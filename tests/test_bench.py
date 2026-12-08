@@ -138,3 +138,16 @@ def test_environment_and_report(tmp_path, ring4_path, monkeypatch):
     ws = Workspace(tmp_path, "lab").ensure()
     path = bench.write_report(ws, "my label/1", {"a": 1})
     assert path.parent == ws.bench_dir and path.name.startswith("my_label_1-") and json.loads(path.read_text()) == {"a": 1}
+
+
+def test_cpu_power_state_reads_governor_and_idle_driver(tmp_path):
+    from qnetlab.bench import cpu_power_state
+    for i, g in ((0, "powersave"), (1, "powersave"), (2, "performance")):
+        (tmp_path / f"cpu{i}" / "cpufreq").mkdir(parents=True)
+        (tmp_path / f"cpu{i}" / "cpufreq" / "scaling_governor").write_text(g + "\n")
+    (tmp_path / "cpuidle").mkdir()
+    (tmp_path / "cpuidle" / "current_driver").write_text("intel_idle\n")
+    (tmp_path / "cpuidle" / "current_governor_ro").write_text("menu\n")
+    assert cpu_power_state(tmp_path) == {"cpu_governor": "performance,powersave", "cpuidle_driver": "intel_idle",
+                                         "cpuidle_governor": "menu"}
+    assert cpu_power_state(tmp_path / "nada") == {"cpu_governor": None, "cpuidle_driver": None, "cpuidle_governor": None}

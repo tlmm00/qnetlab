@@ -5,6 +5,8 @@
 build/
 # diretórios de trabalho alternativos (qnetlab -w <dir>)
 work/
+# saídas de experimentos e da bateria (scripts/run_battery.py): os pacotes incluem logs com chaves QKD/ESP
+results/
 *.npk
 output.tar.gz
 

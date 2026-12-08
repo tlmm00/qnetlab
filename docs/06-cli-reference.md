@@ -130,6 +130,7 @@ Variáveis: `TOPO` (padrão `topologies/ring4.yaml`), `WORK` (padrão `build`). 
 | `load` · `collect` · `run` | idem | |
 | `destroy` | `qnetlab destroy …` | |
 | `clean` | `rm -rf $(WORK)` | **não** remove o projeto do GNS3 |
+| `battery` | `python scripts/run_battery.py $(ARGS)` | bateria N0–N2 (opcional N3): derruba os outros laboratórios, recria cada ambiente, exige `verify` ok e roda os testes; resultado em `results/battery-<UTC>/summary.md`. `make battery ARGS="--dry-run"` mostra o plano |
 
 ## 4. Uso programático
 

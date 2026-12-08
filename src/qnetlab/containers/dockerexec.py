@@ -73,6 +73,14 @@ class DockerExec:
     def exec(self, node: str, argv: Sequence[str], timeout: int = 60) -> str:
         return self._docker("exec", self.container(node), *argv, timeout=timeout)
 
+    def exec_detached(self, node: str, argv: Sequence[str]) -> None:
+        """``docker exec -d``: o processo continua no contêiner depois que o comando retorna (ping/iperf3 longos)."""
+        self._docker("exec", "-d", self.container(node), *argv, timeout=30)
+
+    def cp_to(self, node: str, src: Path, dest: str) -> None:
+        """Copia um arquivo do host para dentro do contêiner do nó."""
+        self._docker("cp", str(src), f"{self.container(node)}:{dest}")
+
     def http(self, node: str, method: str, port: int, path: str, body: Optional[dict] = None,
              timeout: int = 20) -> str:
         """Requisição HTTP a 127.0.0.1:<port> *dentro* do contêiner (usa o curl da imagem-base)."""

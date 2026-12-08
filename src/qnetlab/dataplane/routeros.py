@@ -50,6 +50,13 @@ class RouterOsClient:
     def get(self, path: str, **params: Any) -> Any:
         return self._call("GET", path, params=params or None)
 
+    def set_where(self, path: str, values: Dict[str, Any], **match: Any) -> int:
+        """``PATCH`` em cada item de ``path`` que casa com ``match`` (ex.: ``name="qkd-prop"``). Devolve quantos."""
+        items = self.get(path, **match) or []
+        for it in items:
+            self._call("PATCH", f"{path}/{it['.id']}", json=values)
+        return len(items)
+
     def wait_ready(self, timeout: float = 180.0) -> None:
         deadline = time.time() + timeout
         last: Optional[Exception] = None

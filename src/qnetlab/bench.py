@@ -261,6 +261,23 @@ def _cmd(argv: Sequence[str]) -> Optional[str]:
     return res.stdout.strip() if res.returncode == 0 and res.stdout.strip() else None
 
 
+def cpu_power_state(sys_cpu: Path = Path("/sys/devices/system/cpu")) -> Dict[str, Any]:
+    """Governador de frequência e driver de estados ociosos da CPU: a linha de base de 02/12/2026 alternou entre
+    ~2,6 e ~4,6 ms conforme a carga do host (hipótese: gestão de energia). Registrado em toda evidência."""
+    def read(rel: str) -> Optional[str]:
+        try:
+            return (sys_cpu / rel).read_text().strip() or None
+        except OSError:
+            return None
+    govs = set()
+    for d in sorted(sys_cpu.glob("cpu[0-9]*")):
+        g = read(f"{d.name}/cpufreq/scaling_governor")
+        if g:
+            govs.add(g)
+    return {"cpu_governor": ",".join(sorted(govs)) or None, "cpuidle_driver": read("cpuidle/current_driver"),
+            "cpuidle_governor": read("cpuidle/current_governor_ro") or read("cpuidle/current_governor")}
+
+
 def environment(topology_path: "str | Path | None" = None, extra: Optional[Dict[str, Any]] = None,
                 proc: Path = Path("/proc")) -> Dict[str, Any]:
     cpu_model = None
@@ -281,6 +298,7 @@ def environment(topology_path: "str | Path | None" = None, extra: Optional[Dict[
         "docker": _cmd(["docker", "version", "--format", "{{.Server.Version}}"]),
         "git_commit": _cmd(["git", "-C", str(Path(__file__).resolve().parent), "rev-parse", "HEAD"]),
         "utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        **cpu_power_state(),
     }
     if topology_path:
         env["topology_sha256"] = hashlib.sha256(Path(topology_path).read_bytes()).hexdigest()

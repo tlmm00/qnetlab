@@ -4,7 +4,7 @@ Este plano define **como demonstrar, com evidências, que o QNetLab serve ao que
 IPsec/PPK em laboratórios reproduzíveis. Ele organiza os testes pelos cinco princípios de validação — **fidelidade,
 segurança, rede, desempenho e utilidade** — e separa o que já está coberto do que depende de laboratório real.
 
-> **Como ler os "critérios".** Os limiares numéricos são **propostas** para discussão: devem ser calibrados com uma linha de base
+> **Como ler os "critérios".** Os limiares numéricos são **propostas** para discussão: devem ser calibrados com um baseline
 > (FID-00) antes de virarem critérios de aceite. Os "resultados esperados hoje" vêm da leitura do código e são **hipóteses a
 > confirmar**, não medições.
 
@@ -77,7 +77,7 @@ aproximação. Para fenômenos quânticos, ele define o que seria preciso estend
 
 | ID | Experimento | Procedimento | Métrica | Critério proposto | Nível |
 |---|---|---|---|---|---|
-| FID-00 | **Linha de base** | `make up` + `make run` × 10 no ring4 em repouso | média/variância de RTT, tempo de `up`, uso de CPU | define as tolerâncias dos demais testes | N1 |
+| FID-00 | **Baseline** | `make up` + `make run` × 10 no ring4 em repouso | média/variância de RTT, tempo de `up`, uso de CPU | define as tolerâncias dos demais testes | N1 |
 | FID-01 | Conformidade da API ETSI 014 | Suíte de testes da API do KME em loopback: campos de `status`, códigos 400/503, `size` múltiplo de 8, `number` 1–128, `key_ID` UUID, chave com 32 bytes, `enc_keys` → `dec_keys` devolve a mesma chave | % de requisitos atendidos | 100 % dos requisitos "devem" (RFC 2119) da norma; desvios listados | N0 |
 | FID-02 | Igualdade de chave ponta a ponta | Durante 1 h, registrar `key_ID`/hash da chave obtida pelo CHR A e pela B (logs dos KMEs e `logs/KME*.log`) | nº de divergências; chaves repetidas | 0 divergências; 0 reutilizações de `key_ID` | N2 |
 | FID-03 | PPK no IKEv2 (RFC 8784) | Capturar `ether2` e decodificar IKE: notificação de uso de PPK, `PPK_IDENTITY`, `IKE_AUTH` | presença e ordem das mensagens | mensagens presentes quando `ppk_mode: qkd`; ausentes com `none` | N2 |
@@ -174,7 +174,7 @@ com um marcador (`network`) é uma melhoria barata (§8).
 | UTI-04 | **Cliente ETSI 014 externo** | Um SAE de teste (fora do CHR) chamando o KME com mTLS | obtém chaves; mesmo `key_ID` no par | exige certificados para o NODE (HAB-06) |
 | UTI-05 | **Troca do KME** | `containers.kme_source_dir` com outra implementação/versão do KME | túnel sobe sem alterar o QNetLab; o que mudou na configuração | mede a *portabilidade* (o contrato é a API ETSI 014) |
 | UTI-06 | **Uso por script** | Varredura de parâmetros (ex.: `proposal_lifetime` × taxa de chaves) via `qnetlab.lab.Lab` + agregação | execução sem intervenção; resultados em formato único | integração com notebooks e CI |
-| UTI-07 | **Reprodução por terceiros** | Alguém fora do projeto segue `docs/` e reproduz um experimento de referência | resultado dentro do IC 95 % da linha de base; tempo gasto; dúvidas registradas | teste de usabilidade da documentação |
+| UTI-07 | **Reprodução por terceiros** | Alguém fora do projeto segue `docs/` e reproduz um experimento de referência | resultado dentro do IC 95 % do baseline; tempo gasto; dúvidas registradas | teste de usabilidade da documentação |
 | UTI-08 | **Extensibilidade** | Adicionar um parâmetro de configuração e uma métrica nova | tempo e linhas de código; testes verdes | mede o custo de evoluir |
 
 ## 9. Habilitadores: o que o framework precisa ganhar para executar o plano
@@ -232,7 +232,7 @@ tests/test_kme_conformance.py  FID-01 (N0), ainda inexistente
 |---|---|---|
 | **0 — Base** (sem laboratório) | FID-01, FID-09, SEG-04/05 (certificados, em loopback), marcador `network`, HAB-08 | suíte N0 ampliada |
 | **1 — Habilitadores** | HAB-01…05 (implementados; falta validar em GNS3 real) | `qnetlab bench`, `qnetlab capture`, `qnetlab fault`, `tests/lab` |
-| **2 — Linha de base** | FID-00, DES-03, N1 no ring4 e ring6 | tolerâncias e orçamento de tempo |
+| **2 — Baseline** | FID-00, DES-03, N1 no ring4 e ring6 | tolerâncias e orçamento de tempo |
 | **3 — Fidelidade e segurança** | FID-02…08, SEG-01…13 | tabela de aderência (fidelidade) e lista de *findings* |
 | **4 — Rede** | REDE-01…10 | relatório de cenários de falha |
 | **5 — Desempenho e escala** | DES-01, 02, 04…08 | modelo de custo e limite de escala |
@@ -265,10 +265,10 @@ Conclusão: confirmou / refutou / inconclusivo — desvios e decisão (aceitar, 
 |---|---|
 | Simulador de KME ≠ equipamento QKD real | declarar o escopo (§2); não extrapolar taxa/segurança quântica |
 | Virtualização distorce desempenho (CPU compartilhada, licença do CHR, *steal*) | DES-05, relatar o hardware, repetir em hosts distintos |
-| Medição perturba o sistema (sondas, capturas) | taxas baixas na linha de base; comparar com/sem captura |
+| Medição perturba o sistema (sondas, capturas) | taxas baixas na baseline; comparar com/sem captura |
 | Estado residual entre execuções | recriar o laboratório (`make up` recria) e registrar o `project_id` |
 | Viés do experimentador (limiares escolhidos depois) | critérios no registro **antes** de rodar; pré-definir *outliers* |
-| Dependência da versão do RouterOS | fixar `router.update_version`; repetir a linha de base ao atualizar |
+| Dependência da versão do RouterOS | fixar `router.update_version`; repetir a baseline ao atualizar |
 | Dados de um único anel | repetir em ring4 e ring6 (e em outro tamanho para escala) |
 
 ## 11. Próximos passos sugeridos
@@ -276,4 +276,4 @@ Conclusão: confirmou / refutou / inconclusivo — desvios e decisão (aceitar, 
 1. Revisar este plano (limiares, prioridades) e escolher 3–5 testes "de ouro" para a primeira rodada: **FID-02, SEG-01, SEG-03, REDE-02, DES-03**.
 2. ~~Implementar os habilitadores A (HAB-01…05)~~ — **feito**; o próximo passo é executar `tests/lab` em um laboratório real e
    corrigir as diferenças (§9.1). Depois, escrever os testes FID-02, SEG-03, REDE-02 e DES-03 sobre eles.
-3. Executar a Fase 2 (linha de base) e só então congelar os critérios numéricos.
+3. Executar a Fase 2 (baseline) e só então congelar os critérios numéricos.

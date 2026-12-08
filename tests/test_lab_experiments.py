@@ -164,10 +164,25 @@ def test_disruptive_lab_tests_never_run_unless_explicitly_requested():
     """`make test` com QNETLAB_TOPOLOGY definido não pode derrubar enlaces/nós do laboratório do usuário."""
     default = _run_lab_suite({})
     assert "disruptivo (derruba enlaces/nós)" in default
-    assert default.count("disruptivo (derruba") == 2                     # link down/up e KME1 stop/start
+    assert default.count("disruptivo (derruba") == 3     # link down/up, KME1 stop/start e perda injetada (FID-08)
     by_marker = _run_lab_suite({}, "-m", "disruptive")
     assert "disruptivo (derruba" not in by_marker
     by_env = _run_lab_suite({"QNETLAB_DISRUPTIVE": "1"})
     assert "disruptivo (derruba" not in by_env
     excluded = _run_lab_suite({}, "-m", "lab and not disruptive")
     assert "disruptivo (derruba" not in excluded                          # deselecionados, nem rodam
+
+
+def test_campaign_lab_tests_only_run_when_requested():
+    """Experimentos de campanha (minutos a horas) não entram no N1/N2 nem no `make test`."""
+    import re
+    default = _run_lab_suite({})
+    skipped = sum(int(n) for n in re.findall(r"SKIPPED \[(\d+)\] [^\n]*campanha \(minutos a horas\)", default))
+    assert skipped == 13                                # DES-06 (7), DES-07 (1), REDE-06 (3), REDE-01 (1), SEG-07 (1)
+    excluded = _run_lab_suite({}, "-m", "lab and not disruptive and not campaign")
+    assert "campanha (minutos" not in excluded
+    picked = _run_lab_suite({}, "-m", "campaign")
+    assert "campanha (minutos" not in picked
+    assert sum(int(n) for n in re.findall(r"SKIPPED \[(\d+)\] [^\n]*disruptivo \(derruba", picked)) == 5   # ainda exige o disruptivo
+    both = _run_lab_suite({}, "-m", "campaign and disruptive")
+    assert "campanha (minutos" not in both and "disruptivo (derruba" not in both and "5 errors" in both
