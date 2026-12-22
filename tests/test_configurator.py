@@ -285,7 +285,7 @@ def test_upgrade_host_downloads_once_and_installs_on_every_old_router(cfg, monke
     calls = _old_routers(monkeypatch, tmp_path)
     versions = dp.upgrade()
     assert set(versions.values()) == {"7.24.1"}
-    assert [c for c in calls if c[0] != "latest"] == [("7.24.1", "x86", str(dp.ws.root / "cache"))]   # 1 download p/ 8 CHRs
+    assert [c for c in calls if c[0] != "latest"] == [("7.24.1", "x86", str(dp.ws.root.parent / "_cache" / "routeros"))]   # 1 download p/ 8 CHRs, cache compartilhado
     assert ("latest", "stable") in calls
     assert all(FakeRos.instances[c.name].installed[1] == "routeros-7.24.1.npk" for c in plan.chrs())
 

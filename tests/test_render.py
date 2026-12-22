@@ -104,7 +104,8 @@ def test_static_ppk_variant(tmp_path, ring4_path):
     raw["ipsec"].update(ppk_mode="static")
     topo = parse_topology(raw)
     r = RouterConfigRenderer(topo, build_plan(topo), Workspace(tmp_path, topo.name).ensure()).render_router("MKT12")
-    assert "/ip ipsec key qkd set" not in r and "ppk=required" in r
+    assert "/ip ipsec key qkd set" not in r and "ppk=psk" in r and "ppk-secret=" in r and "ppk=required" not in r
+    assert not any("identity add" in ln and "ppk" in ln for ln in r.splitlines())   # identity não tem ppk no 7.22
 
 
 def test_bootstrap_uses_nat_interface(ctx):

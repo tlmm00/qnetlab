@@ -101,6 +101,8 @@ def build_parser() -> argparse.ArgumentParser:
     fl.add_argument("--delay", type=float, metavar="MS", help="atraso (ms), 0-32767")
     fl.add_argument("--jitter", type=float, default=0, metavar="MS", help="jitter ± (ms); exige --delay")
     fl.add_argument("--loss", type=float, metavar="PCT", help="perda aleatória (%%), 0-100")
+    fl.add_argument("--compensate-ubridge", action="store_true",
+                    help="pede PCT-1 ao filtro: o ubridge do GNS3 descarta (p+1)%% para packet_loss=p")
     fl.add_argument("--corrupt", type=float, metavar="PCT", help="corrupção (%%), 0-100")
     fl.add_argument("--drop-every", type=int, metavar="N", help="descarta 1 a cada N pacotes (-1 = todos)")
     fl.add_argument("--bpf", action="append", metavar="EXPR", help="descarta o que casar com a expressão BPF (repetível)")
@@ -174,7 +176,8 @@ def _run_fault(lab: Lab, args: argparse.Namespace) -> int:
                 raise QNetLabError("Informe ao menos um de --delay, --loss, --corrupt, --drop-every, --bpf "
                                    "(para remover filtros use 'fault clear').")
             print(json.dumps(inj.set_link(ref, delay_ms=args.delay, jitter_ms=args.jitter, loss_pct=args.loss,
-                                          corrupt_pct=args.corrupt, drop_every=args.drop_every, bpf=args.bpf)))
+                                          corrupt_pct=args.corrupt, drop_every=args.drop_every, bpf=args.bpf,
+                                          compensate_ubridge=args.compensate_ubridge)))
         elif fc == "down":
             inj.down(ref)
         elif fc == "up":

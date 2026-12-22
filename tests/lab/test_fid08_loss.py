@@ -22,6 +22,11 @@ Execução (cerca de 15 min por topologia; o laboratório tem de estar sem filtr
     python -m pytest tests/lab/test_fid08_loss.py -k calibration -v -rs   # só a calibração (não disruptiva)
 
 Variáveis: ``QNETLAB_FID08_COUNT`` (pacotes por nível; padrão 3000) e ``QNETLAB_FID08_LEVELS`` (padrão "1,5,10").
+
+Método revisado (FID-02 do TCC, Fase 5 do plano de ação): ``test_fid08_loss_ci95_contains_target`` pede ao filtro
+p - 1 (compensação do defeito do ubridge, ``QNETLAB_FID08_COMPENSATE=0`` desliga) e exige que o IC 95 % de Wilson de
+cada sentido contenha p. O número de pacotes vem da precisão desejada: n = z² p (1 - p) / e², com
+``QNETLAB_FID08_HALF_WIDTH_PP`` (meia largura do IC, em pontos percentuais; padrão 0,16 -> ~15.000 pacotes a 1 %).
 """
 from __future__ import annotations
 
@@ -150,6 +155,15 @@ def _measure(lab, t, count: int) -> Dict[str, object]:
     }
 
 
+def sample_size(p: float, half_width: float, z: float = 1.959963984540054) -> int:
+    """Pacotes para um IC de meia largura ``half_width`` (fração) em torno de ``p`` (aproximação normal)."""
+    return int(-(-z * z * p * (1 - p) // (half_width * half_width)))
+
+
+HALF_WIDTH_PP = float(os.environ.get("QNETLAB_FID08_HALF_WIDTH_PP", "0.16"))
+COMPENSATE = os.environ.get("QNETLAB_FID08_COMPENSATE", "1") != "0"
+
+
 # ------------------------------------------------------------------------------------------- testes
 @pytest.mark.plan("FID-08")
 @pytest.mark.parametrize("kind", ["tunnel", "clear"])
@@ -225,3 +239,41 @@ def test_fid08_loss_is_applied_once_per_direction(lab, faults, evidence, kind, l
     assert lo <= predicted_rt <= hi, (
         f"perda de ida e volta do ping ({100 * ping_lost / m['ping']['transmitted']:.2f}%) incoerente com a prevista "
         f"pelos contadores ({100 * predicted_rt:.2f}%): há perda fora do enlace (CHR, IPsec, NODE)")
+
+
+@pytest.mark.plan("FID-08")
+@pytest.mark.disruptive
+@pytest.mark.parametrize("kind", ["tunnel", "clear"])
+@pytest.mark.parametrize("loss_pct", LEVELS)
+def test_fid08_loss_ci95_contains_target(lab, faults, evidence, kind, loss_pct):
+    """Critério revisado (registrado antes da execução, Fase 5 do plano de ação):
+    com o filtro pedindo p - 1 (compensação do ubridge), o IC 95 % de Wilson da perda medida em CADA sentido contém
+    p; o número de pacotes é dimensionado pela meia largura ``QNETLAB_FID08_HALF_WIDTH_PP``.
+    Sem compensação (``QNETLAB_FID08_COMPENSATE=0``), o alvo passa a ser p + 1 (perda efetiva do ubridge).
+    Registra também a assimetria ida x volta (diferença e se os dois IC se sobrepõem)."""
+    t = _tunnel(lab, kind)
+    ref = faults.links.one(t.a, t.b, kind="ring")
+    _require_clean(lab, faults, ref)
+    target = loss_pct / 100 if COMPENSATE else (loss_pct + 1) / 100
+    count = max(sample_size(target, HALF_WIDTH_PP / 100), MIN_PACKETS)
+    applied = faults.set_link(ref, loss_pct=loss_pct, compensate_ubridge=COMPENSATE)
+    time.sleep(2)
+    try:
+        m = _measure(lab, t, count)
+    finally:
+        faults.clear(ref)
+    res = {}
+    for name, d in (("ab", m["ab"]), ("ba", m["ba"])):
+        lo, hi = wilson(max(d.lost, 0), d.sent)
+        res[name] = {**d.as_dict(target), "ci95_pct": [round(100 * lo, 3), round(100 * hi, 3)],
+                     "contains_target": lo <= target <= hi}
+    (alo, ahi), (blo, bhi) = (wilson(max(m[k].lost, 0), m[k].sent) for k in ("ab", "ba"))
+    evidence.record("link", {"label": ref.label, "kind": kind, "filters": applied, "compensated": COMPENSATE})
+    evidence.record("target_pct", round(100 * target, 3))
+    evidence.record("packets_planned", count)
+    evidence.record("result", res)
+    evidence.record("asymmetry", {"ab_minus_ba_pp": round(100 * (m["ab"].fraction - m["ba"].fraction), 3),
+                                  "ci_overlap": not (ahi < blo or bhi < alo)})
+    bad = {k: v["ci95_pct"] for k, v in res.items() if not v["contains_target"]}
+    assert not bad, (f"{ref.label}: IC 95 % da perda não contém o alvo {100 * target:.2f}% "
+                     f"(filtro {applied}): {bad}")

@@ -74,7 +74,7 @@ $ qnetlab bench up      --recreate --label ring4 -t …                    # `up
 
 | Comando | Comportamento |
 |---|---|
-| `fault link` | Aplica `--delay MS [--jitter MS]`, `--loss PCT`, `--corrupt PCT`, `--drop-every N`, `--bpf EXPR` (repetível; **descarta** o que casar). **Substitui** todos os filtros do enlace. Exige ao menos um filtro. |
+| `fault link` | Aplica `--delay MS [--jitter MS]`, `--loss PCT`, `--corrupt PCT`, `--drop-every N`, `--bpf EXPR` (repetível; **descarta** o que casar). **Substitui** todos os filtros do enlace. Exige ao menos um filtro. `--compensate-ubridge` pede `PCT-1` ao filtro, porque o ubridge do GNS3 descarta (p+1) % para `packet_loss=p`. |
 | `fault down` / `up` | Suspende / religa o enlace (`suspend` do GNS3). |
 | `fault clear` | Sem argumentos ou com `--all`: restaura **todos** os enlaces alterados; com `A [B]`: só aquele. |
 | `fault node` | `stop`, `start`, `restart` (`reload`), `pause` (`suspend`), `resume`. Espera o estado final (`--no-wait` para não esperar). Vale para CHR, KME e NODE. |

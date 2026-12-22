@@ -243,6 +243,44 @@ class ResourceSampler:
         return {k: _stats(v) for k, v in sorted(series.items()) if v}
 
 
+def node_type(name: str) -> str:
+    """Tipo do nó pelo nome no GNS3: ``MKT*`` -> chr, ``KME*`` -> kme, ``NODE*`` -> node, o resto -> other."""
+    up = name.upper()
+    for prefix, kind in (("MKT", "chr"), ("KME", "kme"), ("NODE", "node")):
+        if up.startswith(prefix):
+            return kind
+    return "other"
+
+
+def by_node_type(summary: Dict[str, Dict[str, float]]) -> Dict[str, Dict[str, Any]]:
+    """DES-01: CPU e memória POR NÓ, agregadas por tipo (média entre os nós do tipo das medianas e dos p95 de cada nó).
+
+    Lê as séries ``chr.<nó>.cpu_pct|rss_mb`` e ``containers.<nó>.cpu_pct|mem_mb`` do :meth:`ResourceSampler.summary`."""
+    per: Dict[str, Dict[str, Dict[str, float]]] = {}
+    for key, st in summary.items():
+        parts = key.split(".")
+        if len(parts) != 3 or parts[0] not in ("chr", "containers"):
+            continue
+        _, node, metric = parts
+        metric = {"rss_mb": "mem_mb"}.get(metric, metric)
+        per.setdefault(node, {})[metric] = st
+    out: Dict[str, Dict[str, Any]] = {}
+    for node, metrics in per.items():
+        kind = node_type(node)
+        agg = out.setdefault(kind, {"nodes": 0, "cpu_p50": [], "cpu_p95": [], "mem_p50": []})
+        agg["nodes"] += 1
+        if "cpu_pct" in metrics:
+            agg["cpu_p50"].append(metrics["cpu_pct"]["p50"])
+            agg["cpu_p95"].append(metrics["cpu_pct"]["p95"])
+        if "mem_mb" in metrics:
+            agg["mem_p50"].append(metrics["mem_mb"]["p50"])
+    for kind, agg in out.items():
+        for k in ("cpu_p50", "cpu_p95", "mem_p50"):
+            xs = agg[k]
+            agg[k] = round(sum(xs) / len(xs), 2) if xs else None
+    return out
+
+
 def saturation(summary: Dict[str, Dict[str, float]], threshold: float = CPU_SATURATION_PCT) -> Dict[str, Any]:
     """Regra do plano (DES-05): CPU do host acima do limite em p95 invalida a medição de desempenho."""
     host = summary.get("host.cpu_pct", {}).get("p95")

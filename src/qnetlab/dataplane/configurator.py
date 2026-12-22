@@ -14,7 +14,7 @@ from ..infra.console import RouterOsConsole
 from ..pki import CertificateAuthority
 from ..workspace import Workspace
 from .context import router_files
-from .package import fetch_package, latest_version
+from .package import fetch_package, latest_version, shared_cache_dir
 from .renderer import RouterConfigRenderer
 from .routeros import RouterOsClient
 from .verify import RouterExpectation, evaluate, expectation_for
@@ -116,7 +116,7 @@ class DataPlaneConfigurator:
                                 f"({want}). Troque router.update_channel ou defina router.update_version.")
         log.info("Atualizando %d CHR(s) %s -> %s (pacote baixado uma vez no host)", len(old),
                  sorted({versions[n] for n in old}), target)
-        pkgs = {arch: fetch_package(target, arch, self.ws.root / "cache")
+        pkgs = {arch: fetch_package(target, arch, shared_cache_dir(self.ws.root))
                 for arch in sorted({info[n][1] for n in old})}
 
         def host(name: str) -> str:

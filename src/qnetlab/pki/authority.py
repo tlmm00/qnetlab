@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import secrets
 import logging
 import os
 import shutil
@@ -49,7 +50,8 @@ def entities_from_plan(topo: Topology, plan: AddressPlan) -> List[Entity]:
     out: List[Entity] = []
     for sid, sp in plan.sites.items():
         kme = sp.kme
-        # O RouterOS valida o IP usado na conexão: todos os IPs do KME vão no SAN.
+        # O RouterOS (7.22) identifica o KME pelo CN, que precisa ser igual ao kme-id de /ip ipsec key qkd, e não pelo
+        # SAN (SEG-05, bateria de 21/12/2026). Os IPs vão no SAN para outros clientes TLS (curl, testes).
         out.append(Entity(
             cn=kme.kme_id,
             ips=("127.0.0.1", *[str(i.ip) for i in kme.ifaces.values()]),
@@ -144,11 +146,40 @@ class CertificateAuthority:
         if self._manifest.exists():
             self._manifest.unlink()
 
-    def issue(self, ent: Entity, force: bool = False) -> bool:
-        """Emite (ou reaproveita) o certificado da entidade. Retorna True se emitiu."""
+    def _sign_expired(self, csr: Path, ext: Path, crt: Path, tmpd: Path, ended_days_ago: int) -> None:
+        """Assina ``csr`` com validade de 1 dia que terminou ``ended_days_ago`` dias atrás (``openssl ca``)."""
+        import datetime as _dt
+        now = _dt.datetime.now(_dt.timezone.utc)
+        end = now - _dt.timedelta(days=ended_days_ago)
+        start = end - _dt.timedelta(days=1)
+        fmt = "%Y%m%d%H%M%SZ"
+        (tmpd / "index.txt").write_text("", encoding="utf-8")
+        (tmpd / "serial").write_text(f"{secrets.randbits(64):016X}\n", encoding="utf-8")
+        (tmpd / "new").mkdir()
+        cnf = tmpd / "ca.cnf"
+        cnf.write_text("\n".join([
+            "[ca]", "default_ca=tmp_ca", "[tmp_ca]", f"database={tmpd / 'index.txt'}", f"serial={tmpd / 'serial'}",
+            f"new_certs_dir={tmpd / 'new'}", "default_md=sha384", "policy=pol", "unique_subject=no",
+            "copy_extensions=none", "[pol]", "commonName=supplied", "countryName=optional",
+            "organizationName=optional", ""]), encoding="utf-8")
+        self._run("ca", "-batch", "-config", str(cnf), "-cert", str(self.ca_cert), "-keyfile", str(self.ca_key),
+                  "-in", str(csr), "-out", str(crt), "-extfile", str(ext), "-notext", "-preserveDN",
+                  "-startdate", start.strftime(fmt), "-enddate", end.strftime(fmt))
+
+    def issue(self, ent: Entity, force: bool = False, days: int | None = None) -> bool:
+        """Emite (ou reaproveita) o certificado da entidade. Retorna True se emitiu.
+
+        ``days`` substitui ``pki.validity_days`` só nesta emissão (testes de rejeição de certificado). ``days <= 0``
+        produz um certificado JÁ EXPIRADO: válido por um dia, terminado ``1 - days`` dias atrás. É emitido pelo
+        ``openssl ca`` com datas explícitas, porque o ``x509 -req -days -1`` só funciona em algumas versões do OpenSSL
+        (o 3.x mais novo recusa número não positivo). Uma emissão com ``days`` é sempre refeita e não entra no
+        manifesto.
+        """
         manifest = self._load_manifest()
         fp = ent.fingerprint(self.cfg.key_type)
         crt, key = self.cert_path(ent.cn), self.key_path(ent.cn)
+        if days is not None:
+            force = True
         if not force and crt.exists() and key.exists() and manifest.get(ent.cn) == fp:
             log.debug("Certificado de %s já está atualizado", ent.cn)
             return False
@@ -175,12 +206,20 @@ class CertificateAuthority:
             lines += [f"IP.{i}={ip}" for i, ip in enumerate(dict.fromkeys(ent.ips), 1)]
             lines += [f"DNS.{i}={d}" for i, d in enumerate(dict.fromkeys(ent.dns), 1)]
             ext.write_text("\n".join(lines) + "\n", encoding="utf-8")
-            self._run(
+            if days is not None and days <= 0:
+                self._sign_expired(csr, ext, crt, tmpd, ended_days_ago=1 - days)
+            else:
+                self._run(
                 "x509", "-req", "-in", str(csr), "-CA", str(self.ca_cert), "-CAkey", str(self.ca_key),
                 "-CAcreateserial", "-CAserial", str(self.dir / "ca.srl"),
-                "-days", str(self.cfg.validity_days), "-sha384", "-extfile", str(ext),
+                "-days", str(self.cfg.validity_days if days is None else days), "-sha384", "-extfile", str(ext),
                 "-out", str(crt),
-            )
+                )
+        if days is not None:
+            manifest.pop(ent.cn, None)
+            self._manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
+            log.info("Certificado emitido (validade %d dias, fora do manifesto): %s", days, ent.cn)
+            return True
         manifest[ent.cn] = fp
         self._manifest.write_text(json.dumps(manifest, indent=2, sort_keys=True), encoding="utf-8")
         log.info("Certificado emitido: %s", ent.cn)

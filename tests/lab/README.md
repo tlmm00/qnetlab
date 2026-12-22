@@ -80,7 +80,8 @@ QNETLAB_REDE01_RATIOS=0.5 python -m pytest tests/lab/test_rede01_exhaustion.py -
 
 Como a escassez é criada: o anel sobe com geração rápida e o teste reescreve `peer_sync` no `kme_config.yaml` dos KMEs
 **geradores** (no KMS-sim, só o KME de menor ID de cada par gera; um KME que gera para dois pares os atende em
-sequência) e os reinicia; o pool fica no sqlite e sobrevive. `qnetlab.telemetry.kml.params_for_rate` calcula
+sequência) e os reinicia com stop + start (o `reload` do GNS3 deixou os KMEs mudos); o pool fica no sqlite e
+sobrevive. A escassez só começa a contar quando os túneis voltam do reinício (senão o teste é inconclusivo). `qnetlab.telemetry.kml.params_for_rate` calcula
 `sync_interval_s = generation_delay_s = d` para a taxa pedida; o modelo foi conferido contra o KME real em
 `tests/test_kml_local.py`. Os parâmetros originais são restaurados no fim, mesmo com falha.
 
@@ -88,9 +89,29 @@ O amostrador da KML grava `build/<lab>/logs/kml-*.jsonl` (a cada 10 s: chaves di
 cache e chaves recebidas em cada CHR, estado do IKE e uso do PPK). As variáveis de cada experimento estão no cabeçalho
 do arquivo (`QNETLAB_REDE01_WARMUP_S`, `QNETLAB_DES06_ROUNDS`, `QNETLAB_REDE06_LIFETIMES`, ...).
 
-Achado já confirmado offline (`tests/test_kml_local.py`, `xfail` estrito): no KMS-sim, `enc_keys` marca a chave como
-usada só no KME que a entregou; o KME par continua com ela disponível e a entrega ao SAE da outra ponta. Chaves tiradas
-por quem tem uma credencial de SAE podem, portanto, acabar num túnel legítimo. O SEG-07 verifica isso no laboratório.
+Achado corrigido (C1): no KMS-sim original, `enc_keys` marcava a chave como usada só no KME que a entregou; o KME par
+continuava com ela disponível e a entregava ao SAE da outra ponta. Agora `enc_keys` reserva a chave no par antes de
+entregá-la; `tests/test_kml_local.py` (antes `xfail` estrito) passou a exigir o comportamento correto, e o SEG-07 é a
+repetição que confirma a correção no laboratório.
+
+### Validação: experimentos do Cap. 6 do TCC (plano de ação)
+
+Veja `docs/15-validation-action-plan.md` (correspondência de IDs TCC x repositório, correções C1/C2 do KME e
+campanhas da bateria). Arquivos novos:
+
+| Arquivo | IDs (repositório) | Marcadores |
+|---|---|---|
+| `test_fidelity_validation.py` | FID-02 (chave igual, 1 h), FID-03 (USE_PPK), FID-04 (cadência), FID-07 (OSPF) | FID-02/04 `campaign`; FID-07 `disruptive` |
+| `test_security_validation.py` | SEG-02, SEG-03, SEG-04, SEG-05, SEG-06, SEG-08, SEG-11 | SEG-03/04/05/11 `disruptive` |
+| `test_network_validation.py` | REDE-02 revisada (unidade da REDE-10), REDE-03, REDE-04, REDE-05 | `campaign` + `disruptive` |
+| `test_performance_validation.py` | DES-01 por tipo de nó; pré-condição de licença da DES-06 | — |
+
+```bash
+python scripts/run_battery.py --only none --campaign fidelidade,seguranca,rede --rede10-reps 10
+```
+
+Cada evidência grava também `thesis_id` (ID do TCC; `src/qnetlab/planids.py`) e `environment.kme_sha256` (qual KME
+rodou: os testes de KML/segurança pulam como inconclusivos se o KME não tiver a correção C1).
 
 * `@pytest.mark.plan("SEG-01")` liga o teste ao ID do plano.
 * `@pytest.mark.disruptive` marca os que param nós ou derrubam enlaces (o *teardown* restaura tudo; pulados por padrão).

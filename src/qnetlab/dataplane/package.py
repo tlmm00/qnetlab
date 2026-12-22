@@ -1,7 +1,10 @@
 """Pacote RouterOS (.npk) baixado UMA vez no host e enviado por FTP aos CHRs.
 
 Evita depender de DNS/Internet dentro dos CHRs: o host que roda o qnetlab (que tem Internet) baixa o pacote principal
-do canal escolhido para ``build/<lab>/cache`` e o reutiliza em todos os roteadores.
+do canal escolhido para um cache COMPARTILHADO entre laboratórios (``build/_cache/routeros``; ``QNETLAB_PACKAGE_CACHE``
+muda o lugar) e o reutiliza em todos os roteadores. O cache era por laboratório (``build/<lab>/cache``) e cada
+``up --recreate`` de uma topologia nova baixava o pacote de novo: duas execuções da bateria de 21/12/2026 caíram por
+falha de DNS nesse download.
 """
 from __future__ import annotations
 
@@ -21,6 +24,13 @@ DOWNLOAD_URL = "https://download.mikrotik.com/routeros/{version}/{filename}"
 MIN_NPK_BYTES = 5 * 1024 * 1024
 
 Getter = Callable[..., "requests.Response"]
+
+
+def shared_cache_dir(lab_root: Path) -> Path:
+    """Cache de pacotes do host: ``$QNETLAB_PACKAGE_CACHE`` ou ``<workdir>/_cache/routeros`` (irmão dos laboratórios)."""
+    import os
+    env = os.environ.get("QNETLAB_PACKAGE_CACHE")
+    return Path(env).expanduser() if env else Path(lab_root).parent / "_cache" / "routeros"
 
 
 def package_filename(version: str, arch: str) -> str:

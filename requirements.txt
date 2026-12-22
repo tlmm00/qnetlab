@@ -5,3 +5,4 @@ requests>=2.31
 matplotlib>=3.7
 jsonschema>=4.0
 pytest>=7
+flask>=2.3   # KME real em loopback nos testes offline (N0)

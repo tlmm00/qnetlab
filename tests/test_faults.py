@@ -243,3 +243,16 @@ def test_docker_state_reads_stopped_containers_too():
     dx = DockerExec("pid", runner=runner)
     assert dx.state("KME1") == "Exited (137) 3 seconds ago" and dx.state("kme2") == "Up 2 hours"
     assert dx.state("KME9") == "inexistente"
+
+
+def test_ubridge_compensation_asks_one_point_less():
+    """O ubridge descarta (p+1)% para packet_loss=p; com a compensação, pede-se p-1 para obter p."""
+    from qnetlab.faults import ubridge_compensated_loss
+    assert build_filters(loss_pct=5, compensate_ubridge=True) == {"packet_loss": [4]}
+    assert build_filters(loss_pct=1, compensate_ubridge=True) == {"packet_loss": [0]}
+    assert build_filters(loss_pct=5) == {"packet_loss": [5]}
+    assert ubridge_compensated_loss(10) == 9
+    with pytest.raises(QNetLabError):
+        ubridge_compensated_loss(0)
+    with pytest.raises(QNetLabError):
+        ubridge_compensated_loss(2.5)

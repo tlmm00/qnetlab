@@ -164,7 +164,8 @@ def test_disruptive_lab_tests_never_run_unless_explicitly_requested():
     """`make test` com QNETLAB_TOPOLOGY definido não pode derrubar enlaces/nós do laboratório do usuário."""
     default = _run_lab_suite({})
     assert "disruptivo (derruba enlaces/nós)" in default
-    assert default.count("disruptivo (derruba") == 3     # link down/up, KME1 stop/start e perda injetada (FID-08)
+    # link down/up, KME1 stop/start, perda injetada (FID-08: modelos e IC 95 % revisado), FID-07, SEG-03, SEG-04/05, SEG-11
+    assert default.count("disruptivo (derruba") == 8
     by_marker = _run_lab_suite({}, "-m", "disruptive")
     assert "disruptivo (derruba" not in by_marker
     by_env = _run_lab_suite({"QNETLAB_DISRUPTIVE": "1"})
@@ -178,11 +179,14 @@ def test_campaign_lab_tests_only_run_when_requested():
     import re
     default = _run_lab_suite({})
     skipped = sum(int(n) for n in re.findall(r"SKIPPED \[(\d+)\] [^\n]*campanha \(minutos a horas\)", default))
-    assert skipped == 13                                # DES-06 (7), DES-07 (1), REDE-06 (3), REDE-01 (1), SEG-07 (1)
+    # DES-06 (7), DES-07 (1), REDE-06 (1: tempo de vida da topologia implantada), REDE-01 (1), SEG-07 (1),
+    # FID-02 (1), FID-04 (1), REDE-02 (1), REDE-03 (2), REDE-04 (1), REDE-05 (12)
+    assert skipped == 29
     excluded = _run_lab_suite({}, "-m", "lab and not disruptive and not campaign")
     assert "campanha (minutos" not in excluded
     picked = _run_lab_suite({}, "-m", "campaign")
     assert "campanha (minutos" not in picked
-    assert sum(int(n) for n in re.findall(r"SKIPPED \[(\d+)\] [^\n]*disruptivo \(derruba", picked)) == 5   # ainda exige o disruptivo
+    # ainda exige o disruptivo: REDE-06 (1), REDE-01 (1), SEG-07 (1), REDE-02/03/04/05 (16)
+    assert sum(int(n) for n in re.findall(r"SKIPPED \[(\d+)\] [^\n]*disruptivo \(derruba", picked)) == 19
     both = _run_lab_suite({}, "-m", "campaign and disruptive")
-    assert "campanha (minutos" not in both and "disruptivo (derruba" not in both and "5 errors" in both
+    assert "campanha (minutos" not in both and "disruptivo (derruba" not in both and "19 errors" in both

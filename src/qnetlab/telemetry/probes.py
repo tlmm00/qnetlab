@@ -177,7 +177,9 @@ class BackgroundPing:
         self.started: Optional[float] = None
 
     def start(self) -> "BackgroundPing":
-        cmd = f"rm -f {self.path}; {ping_command(self.dst, self.interval_s, int(self.duration_s))} > {self.path}"
+        # as chaves agrupam ping e echo: o '>' vale para os dois (sem elas, só o '__rc' ia para o arquivo e o ping
+        # escrevia na saída descartada do 'exec -d' -- defeito da bateria de 08/12/2026)
+        cmd = f"rm -f {self.path}; {{ {ping_command(self.dst, self.interval_s, int(self.duration_s))}; }} > {self.path} 2>&1"
         self.docker.exec_detached(self.node, ["sh", "-c", cmd])
         self.started = time.time()
         return self
@@ -185,7 +187,7 @@ class BackgroundPing:
     def stop(self) -> None:
         """Encerra o ping antes do prazo (o resumo e o ``__rc`` ainda são gravados: SIGINT)."""
         try:
-            self.docker.exec(self.node, ["sh", "-c", f"pkill -INT -f 'ping .* {re.escape(self.dst)}$' || true"], timeout=20)
+            self.docker.exec(self.node, ["sh", "-c", f"pkill -INT -f '[p]ing .* {re.escape(self.dst)}$' || true"], timeout=20)
         except QNetLabError:
             pass
 
@@ -244,7 +246,9 @@ def iperf3_run(docker: Any, server_node: str, client_node: str, dst: str, second
                udp_mbps: Optional[float] = None, streams: int = 1, length: Optional[int] = None,
                port: int = 5201) -> Dict[str, Any]:
     """Servidor de uma conexão (``-1``) no NODE de destino e cliente no de origem; devolve :func:`parse_iperf3`."""
-    docker.exec(server_node, ["sh", "-c", "pkill -f 'iperf3 -s' || true"], timeout=20)
+    # '[i]perf3' não casa com a própria linha de comando do sh (com 'iperf3 -s' o pkill matava o sh que o executava,
+    # o exec saía com 143 e todo DES-06 de vazão falhava -- bateria de 08/12/2026)
+    docker.exec(server_node, ["sh", "-c", "pkill -f '[i]perf3 -s' || true"], timeout=20)
     docker.exec_detached(server_node, ["iperf3", "-s", "-1", "-p", str(port)])
     time.sleep(1.0)
     out = docker.exec(client_node, iperf3_args(dst, seconds, udp_mbps, streams, length, port),

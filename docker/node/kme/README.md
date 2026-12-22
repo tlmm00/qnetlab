@@ -1,7 +1,10 @@
 # KME — `main.py` (KMS-sim)
 
 Servidor **KME** (*Key Management Entity*) usado pelos laboratórios QNetLab. É o `main.py` do projeto KMS-sim,
-**vendorizado sem alterações** (origem e SHA-256 em [`UPSTREAM.md`](UPSTREAM.md); o arquivo é somente leitura).
+vendorizado com as correções C1 (uso único da chave entre os dois KMEs do par, via `POST /api/v1/kma/reserve`),
+C2 (reposição pelo menor dos dois pools, via `GET /api/v1/kma/pool`) e autorização de SAE pelo CN do certificado
+(origem, SHA-256 e detalhes em [`UPSTREAM.md`](UPSTREAM.md)). **Partes desta página anteriores às correções** (estados
+`synchronized`/`used` apenas, `dec_keys` aceitando chaves `used`) descrevem o comportamento original.
 Esta página documenta o que o código faz; o QNetLab só **gera a configuração** (`kme_config.yaml`) e empacota o programa na imagem.
 
 | | |

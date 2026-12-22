@@ -17,7 +17,7 @@ dependencies = [
 [project.optional-dependencies]
 plots = ["matplotlib>=3.7"]
 schema = ["jsonschema>=4.0"]
-dev = ["pytest>=7", "matplotlib>=3.7", "jsonschema>=4.0"]
+dev = ["pytest>=7", "matplotlib>=3.7", "jsonschema>=4.0", "flask>=2.3"]  # flask: KME real em loopback (test_e2e_local, test_kml_local, test_etsi014_conformance)
 
 [project.scripts]
 qnetlab = "qnetlab.cli:main"

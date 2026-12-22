@@ -133,7 +133,20 @@ class Lab:
             extra["gns3"] = self.client.version().get("version")
         except QNetLabError:
             extra["gns3"] = None
+        extra["kme_sha256"] = self.kme_source_sha256()
         return environment(self.topology_path, extra)
+
+    def kme_source_sha256(self) -> "str | None":
+        """SHA-256 do ``main.py`` do KME usado nas imagens (``containers.kme_source_dir`` ou a cópia vendorizada).
+        As correções C1/C2 do KMS-sim mudam o comportamento da KML: a evidência precisa dizer qual KME rodou."""
+        import hashlib
+        src = self.topo.containers.kme_source_dir
+        path = (Path(src).expanduser() / "main.py") if src else (
+            Path(__file__).resolve().parents[2] / "docker" / "node" / "kme" / "main.py")
+        try:
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+        except OSError:
+            return None
 
     # -------------------------------------------------------------- camada 3
     def docker(self, required: bool = False) -> "DockerExec | None":

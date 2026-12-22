@@ -4,13 +4,20 @@ Roteiro de cada execução (razão ``G/C`` em ``QNETLAB_REDE01_RATIOS``, padrão
 
 1. **aquecimento** (``QNETLAB_REDE01_WARMUP_S``, padrão 300 s): mede a demanda ``C`` de cada túnel (chaves/min);
 2. **escassez**: reconfigura os KMEs geradores para entregar ``G = razão x C`` a cada par (``kml.params_for_rate``:
-   ``sync_interval_s = generation_delay_s = d``) e reinicia-os; o pool continua no sqlite;
+   ``sync_interval_s = generation_delay_s = d``) e os reinicia com stop + start (o ``reload`` do GNS3 deixou os KMEs
+   mudos na bateria de 08/12/2026); o pool continua no sqlite. A escassez só começa a contar quando todos os túneis
+   voltam (até ``QNETLAB_REDE01_SETTLE_S``, 180 s); se não voltarem, o teste é inconclusivo: o reinício, e não a
+   falta de chave, derrubou os túneis;
 3. **observação**: até o pool dos pares com ``G < C`` zerar e os túneis caírem (com folga), no máximo
    ``QNETLAB_REDE01_MAX_S`` (padrão 2700 s); com ``G >= C``, ``QNETLAB_REDE01_STABLE_S`` (padrão 1200 s);
 4. **restauração**: parâmetros originais dos KMEs; espera os túneis voltarem (``QNETLAB_REDE01_RECOVERY_S``, 900 s).
 
-Durante tudo, o amostrador da KML (10 s) grava ``logs/kml-rede01-<razão>.jsonl`` (pools, cache e chaves dos CHRs,
-estado do IKE e uso do PPK) e há um ping de 200 ms em cada túnel.
+Durante tudo, o amostrador da KML (10 s) grava ``logs/kml-rede01-<razão>.jsonl`` (pools dos DOIS KMEs de cada par,
+cache e chaves dos CHRs, estado do IKE e uso do PPK) e há um ping de 200 ms em cada túnel.
+
+Geração e consumo são os **medidos**, não os pedidos: no KMS-sim o gerador repõe olhando só o próprio pool, e o
+consumo pode acontecer no KME do outro lado (quem inicia o rekey). Quando o gerador fica cheio enquanto o outro pool
+esvazia, o enlace é marcado ``refill_blind`` (achado do simulador) e a previsão usa a geração real (zero).
 
 Exige um anel com pool pequeno, para o esgotamento levar minutos e não horas: ``topologies/ring4-scarce.yaml``
 (``kme.sync_threshold: 30``).
@@ -37,6 +44,7 @@ WARMUP_S = env_num("QNETLAB_REDE01_WARMUP_S", 300)
 MAX_S = env_num("QNETLAB_REDE01_MAX_S", 2700)
 STABLE_S = env_num("QNETLAB_REDE01_STABLE_S", 1200)
 RECOVERY_S = env_num("QNETLAB_REDE01_RECOVERY_S", 900)
+SETTLE_S = env_num("QNETLAB_REDE01_SETTLE_S", 180)
 SAMPLE_S = 10.0
 PING_INTERVAL_S = 0.2
 MAX_POOL = 60                       # acima disso o esgotamento leva horas: use ring4-scarce.yaml
@@ -117,8 +125,13 @@ def test_rede01_key_exhaustion(lab, faults, evidence, ratio):
         for g in generators:
             old[g] = retune_kme(docker, faults, g, {"sync_interval_s": plan_gen[g]["sync_interval_s"],
                                                     "generation_delay_s": plan_gen[g]["generation_delay_s"]})
+        sampler.mark("retuned", plan=plan_gen)
+        settled = wait_tunnels_up(lab, probe, SETTLE_S, SAMPLE_S)
+        if settled is None:
+            pytest.skip(f"inconclusivo: os túneis não voltaram em {SETTLE_S:.0f}s depois de reiniciar os KMEs "
+                        f"({', '.join(generators)}); o reinício, não a falta de chave, os derrubou")
         t_scarce = time.time()
-        sampler.mark("scarce", ratio=ratio, plan=plan_gen)
+        sampler.mark("scarce", ratio=ratio, plan=plan_gen, settle_s=settled)
         # 3. observação
         short = [l for l in links if predicted_exhaustion_s(1, predicted_g[l.label], demand[l.label]) is not None]
         preds = [predicted_exhaustion_s(pool0[l.label] or 0, predicted_g[l.label], demand[l.label]) for l in short]
@@ -157,7 +170,8 @@ def test_rede01_key_exhaustion(lab, faults, evidence, ratio):
 
     results: List[dict] = []
     for l in links:
-        r = analyze_exhaustion(sampler.samples, l, t_warm, t_scarce, t_restore, t_end)
+        r = analyze_exhaustion(sampler.samples, l, t_warm, t_scarce, t_restore, t_end,
+                               threshold=lab.topo.kme.sync_threshold)
         r["predicted_gen_per_min"] = round(60 * predicted_g[l.label], 3)
         tl = tls.get(l.tunnel)
         if tl is not None:
@@ -170,6 +184,9 @@ def test_rede01_key_exhaustion(lab, faults, evidence, ratio):
     evidence.record("timeline_s", {"warmup": round(t_scarce - t_warm, 1), "scarcity": round(t_restore - t_scarce, 1),
                                    "recovery_wait": back})
     evidence.record("links", results)
+    blind = [r["link"] for r in results if r.get("refill_blind")]
+    evidence.record("findings", [f"KMS-sim: o gerador de {b} ficou cheio e não repôs enquanto o outro KME esvaziava"
+                                 for b in blind])
 
     problems = []
     for r in results:

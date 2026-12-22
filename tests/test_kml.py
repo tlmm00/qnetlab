@@ -66,6 +66,8 @@ class FakeDocker:
 
     def exec(self, node, argv, timeout=60):
         self.calls.append((node, argv))
+        if argv == ["true"]:
+            return ""
         if "sqlite3" in argv[2]:
             rows = [[peer, st, n] for peer, d in self.pools.get(node, {}).items() for st, n in d.items()]
             return json.dumps(rows)
@@ -122,7 +124,7 @@ def test_retune_rewrites_config_restarts_and_returns_old_values(monkeypatch):
     node, argv = docker.calls[0]
     assert node == "KME1" and argv[3] == "/etc/qnetlab/kme_config.yaml"
     assert json.loads(argv[4]) == {"sync_interval_s": 54.5, "generation_delay_s": 54.5}
-    assert restarted == [("KME1", "restart")]
+    assert restarted == [("KME1", "stop"), ("KME1", "start")]          # stop+start; 'reload' do GNS3 quebrou o KME
 
 
 def test_retune_script_really_edits_yaml(tmp_path):
@@ -140,12 +142,16 @@ def test_retune_script_really_edits_yaml(tmp_path):
 
 
 # --------------------------------------------------------------------------------------------- análise
-def _samples(link, other_id, timeline):
-    """timeline: [(ts, pool, generated_total, received, up, ppk)]."""
+def _samples(link, other_id, timeline, other_pool=None):
+    """timeline: [(ts, pool, generated_total, received, up, ppk)]; ``other_pool(ts, pool)``: pool do outro KME."""
     out = []
+    other_kme = link.kme_b if link.generator == link.kme_a else link.kme_a
+    gen_id = link.id_a if link.generator == link.kme_a else link.id_b
     for ts, pool, gen, rec, up, ppk in timeline:
         routers = {c: {"received": rec, "established": up, "ppk": ppk if up else None} for c in link.chrs}
-        out.append({"ts": ts, "pools": {link.generator: {other_id: {"synchronized": pool, "used": gen - pool}}},
+        op = pool if other_pool is None else other_pool(ts, pool)
+        out.append({"ts": ts, "pools": {link.generator: {other_id: {"synchronized": pool, "used": gen - pool}},
+                                        other_kme: {gen_id: {"synchronized": op, "used": gen - op}}},
                     "routers": routers})
     return out
 
@@ -190,4 +196,41 @@ def test_analyze_without_outage_and_with_ppk_violation(ring4):
     assert res["first_down_s"] is None and res["recovered_after_restore_s"] == 0
     assert res["predicted_empty_s"] is None and res["ratio"] == pytest.approx(2.0, rel=0.05)
     assert res["ppk_violations"] == 1
-    assert link_series([], l) == {"pool": [], "generated": [], "received": [], "up": [], "ppk_ok": []}
+    assert all(v == [] for v in link_series([], l).values())
+
+
+
+def test_retune_waits_until_the_container_answers(monkeypatch):
+    monkeypatch.setattr("time.sleep", lambda s: None)
+    from qnetlab.errors import TelemetryError
+
+    class Slow(FakeDocker):
+        tries = 0
+
+        def exec(self, node, argv, timeout=60):
+            if argv == ["true"]:
+                Slow.tries += 1
+                if Slow.tries < 3:
+                    raise TelemetryError("ainda subindo")
+                return ""
+            return super().exec(node, argv, timeout)
+    faults = types.SimpleNamespace(node=lambda n, a: None)
+    retune_kme(Slow({}), faults, "KME2", {"sync_interval_s": 60})
+    assert Slow.tries == 3
+
+
+def test_analyze_detects_refill_blind_generator_and_zero_generation(ring4):
+    """Bateria de 08/12/2026: o gerador fica cheio (30) e não repõe; o pool do outro KME cai até zerar."""
+    l = kma_links(ring4.plan)[0]
+    other = l.id_b if l.generator == l.kme_a else l.id_a
+    tl = [(t, 30, 41, 10 + t / 60, True, True) for t in range(0, 1801, 30)]   # gerador: 30 disponíveis sempre
+    drain = lambda ts, pool: max(0, 30 - int(ts / 60))                         # noqa: E731 - outro KME: -1/min
+    res = analyze_exhaustion(_samples(l, other, tl, other_pool=drain), l, 0, 300, 1700, 1800, threshold=30)
+    assert res["gen_per_min"] == 0.0 and res["ratio"] == 0.0                     # G = 0 é resultado, não "sem taxa"
+    assert res["refill_blind"] is True
+    assert res["pool_at_scarcity"] == 25 and res["predicted_empty_s"] == pytest.approx(1500, rel=0.02)
+    assert res["observed_empty_s"] == pytest.approx(1500, abs=30)
+    assert res["pools_at_end"] == {l.kme_a if l.generator == l.kme_a else l.kme_b: 30,
+                                   l.kme_b if l.generator == l.kme_a else l.kme_a: 2}
+    ok = analyze_exhaustion(_samples(l, other, tl), l, 0, 300, 1700, 1800, threshold=30)
+    assert ok["refill_blind"] is False

@@ -61,3 +61,18 @@ def test_ec_keys(tmp_path, ring4_path):
     ca = CertificateAuthority(tmp_path / "pki", cfg)
     ca.issue_all([Entity("kme-sim-1", ips=("10.0.0.1",), server=True)])
     ca.verify_chain("kme-sim-1")
+
+
+def test_expired_certificate_for_seg05_is_valid_except_for_the_date(env):
+    """days <= 0 emite pelo 'openssl ca' com datas no passado: só a validade falha (erro 10), a cadeia e o SAN não."""
+    import subprocess
+    ca = env[2]
+    ca.issue_all([Entity(cn="raiz-pronta", ips=("127.0.0.1",))])          # cria a CA
+    ent = Entity(cn="kme-expirado", ips=("10.0.0.1",), dns=("kme-expirado",), server=True)
+    assert ca.issue(ent, days=-1)
+    crt = ca.cert_path(ent.cn)
+    r = subprocess.run(["openssl", "verify", "-CAfile", str(ca.ca_cert), str(crt)], capture_output=True, text=True)
+    assert r.returncode != 0 and "certificate has expired" in (r.stdout + r.stderr)
+    assert "IP Address:10.0.0.1" in subprocess.run(["openssl", "x509", "-in", str(crt), "-noout", "-ext",
+                                                     "subjectAltName"], capture_output=True, text=True).stdout
+    assert ca.issue(Entity(cn="kme-curto", ips=("10.0.0.2",)), days=2)           # days > 0 segue pelo x509 -req

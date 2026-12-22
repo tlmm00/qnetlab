@@ -28,6 +28,13 @@ O que cada etapa faz (docs/14-validation-test-plan.md):
   laboratório recriado; ``exaustao`` = REDE-06 (rekeys frequentes), SEG-07 (pool esvaziado por credencial de SAE) e
   REDE-01 (geração < consumo, razões de ``--rede01-ratios``) na ring4-scarce, cada um num laboratório recriado.
   Os resultados das evidências são consolidados no ``summary.md`` (seção "Campanhas").
+* **Validação** (plano de ação do TCC, Cap. 6): ``--campaign fidelidade,seguranca,rede``:
+  ``fidelidade`` = FID-03 (USE_PPK; também nas variantes ppk-static/ppk-none), FID-07 (OSPF), FID-02 (chave igual por
+  1 h) e FID-04 (cadência: uma topologia por tempo de vida, com e sem PPK); ``seguranca`` = SEG-02/03/04/05/06/08/11
+  (em ring4-control, que tem o controle positivo da SEG-03); ``rede`` = REDE-02 revisada x ``--rede10-reps`` (REDE-10:
+  cada repetição num laboratório recriado, CV consolidado), REDE-03, REDE-04, REDE-05 e REDE-06 numa topologia por
+  tempo de vida. ``--scale-ring12`` acrescenta o anel de 12 sites ao N3. ``--governor-ab`` alterna o governador da
+  CPU entre as repetições da FID-00 (FID-01 do TCC), com ``--governor-cmd``.
 
 Saída em ``results/battery-<UTC>/``: ``summary.md`` (leia este), ``summary.json``, um log por etapa em ``logs/``,
 JUnit XML dos pytest, os ``verify`` e cópias das evidências/bench/capturas geradas durante a bateria. O resumo é
@@ -77,7 +84,45 @@ CAMPAIGNS: Dict[str, List[Tuple[str, List[str]]]] = {
         ("topologies/ring4-scarce.yaml", ["tests/lab/test_rede01_exhaustion.py"]),     # uma execução por razão G/C
     ],
 }
-CAMPAIGN_ALIASES = {"exhaustion": "exaustao", "exaustão": "exaustao"}
+CAMPAIGN_ALIASES = {"exhaustion": "exaustao", "exaustão": "exaustao", "segurança": "seguranca",
+                    "fidelity": "fidelidade", "security": "seguranca", "network": "rede"}
+
+# Campanhas de validação (plano de ação do TCC): (etiqueta, topologia, caminhos do pytest, marcador, disruptivo, env)
+FID = "tests/lab/test_fidelity_validation.py"
+SEG = "tests/lab/test_security_validation.py"
+NET = "tests/lab/test_network_validation.py"
+VALIDATION: Dict[str, List[Tuple[str, str, List[str], str, bool, Dict[str, str]]]] = {
+    "fidelidade": [
+        ("FID-03 ring4", "topologies/ring4.yaml", [f"{FID}::test_fid03_use_ppk_is_negotiated"], "lab", False, {}),
+        ("FID-03 ppk-static", "topologies/ring4-ppk-static.yaml", [f"{FID}::test_fid03_use_ppk_is_negotiated"], "lab",
+         False, {}),
+        ("FID-03 ppk-none (controle)", "topologies/ring4-ppk-none.yaml", [f"{FID}::test_fid03_use_ppk_is_negotiated"],
+         "lab", False, {}),
+        ("FID-07", "topologies/ring4.yaml", [f"{FID}::test_fid07_ospf_convergence"], "disruptive", True, {}),
+        ("FID-02", "topologies/ring4.yaml", [f"{FID}::test_fid02_same_key_material_on_both_kmes"], "campaign", False, {}),
+        *[(f"FID-04 {Path(t).stem}", t, [f"{FID}::test_fid04_rekey_cadence"], "campaign", False, {})
+          for t in ("topologies/ring4-life30s.yaml", "topologies/ring4.yaml", "topologies/ring4-life5m.yaml",
+                    "topologies/ring4-ppk-none-life30s.yaml", "topologies/ring4-ppk-none.yaml",
+                    "topologies/ring4-ppk-none-life5m.yaml")],
+    ],
+    "seguranca": [
+        ("SEG não disruptivos", "topologies/ring4-control.yaml", [SEG], "lab and not disruptive", False, {}),
+        ("SEG disruptivos", "topologies/ring4-control.yaml", [SEG], "disruptive", True, {}),
+    ],
+    "rede": [
+        ("REDE-03", "topologies/ring4.yaml", [f"{NET}::test_rede03_kma_link_down_with_data_plane_up"],
+         "campaign and disruptive", True, {}),
+        ("REDE-04", "topologies/ring4.yaml", [f"{NET}::test_rede04_data_link_down_with_kma_up"],
+         "campaign and disruptive", True, {}),
+        ("REDE-05", "topologies/ring4.yaml", [f"{NET}::test_rede05_degraded_classical_channel"],
+         "campaign and disruptive", True, {}),
+        *[(f"REDE-06 {Path(t).stem}", t, ["tests/lab/test_rede06_rekey_load.py"], "campaign and disruptive", True,
+           {"QNETLAB_REDE06_LIFETIMES": "deployed"})
+          for t in ("topologies/ring4-scarce.yaml", "topologies/ring4-scarce-life30s.yaml",
+                    "topologies/ring4-scarce-life15s.yaml")],
+    ],
+}
+REDE02 = ("topologies/ring4.yaml", [f"{NET}::test_rede02_kme_outage_time_to_failure"])
 
 # Testes que reprovam por causa conhecida e externa ao QNetLab: não derrubam a bateria (exceto com --strict).
 KNOWN_FINDINGS: Dict[str, str] = {
@@ -279,7 +324,7 @@ def consolidate_campaign(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
     # REDE-01: uma linha por enlace e execução
     out["rede01"] = [{"ratio_target": res(r).get("ratio_target"), "outcome": r.get("outcome"), **{k: l.get(k) for k in (
         "link", "ratio", "gen_per_min", "cons_per_min", "pool_at_scarcity", "predicted_empty_s", "observed_empty_s",
-        "first_down_s", "recovered_after_restore_s", "up_fraction", "ppk_violations", "replies_while_down")}}
+        "first_down_s", "recovered_after_restore_s", "up_fraction", "ppk_violations", "replies_while_down", "refill_blind")}}
         for r in records if r["id"] == "REDE-01" for l in (res(r).get("links") or [])]
 
     # SEG-07
@@ -290,6 +335,33 @@ def consolidate_campaign(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
                      "recovered_s": (res(r).get("tunnel") or {}).get("recovered_after_attack_s")}
                     for r in records if r["id"] == "SEG-07"]
     return out
+
+
+def consolidate_rede10(records: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+    """REDE-10: variabilidade da REDE-02 revisada entre repetições (cada uma num laboratório recriado).
+
+    Critério do plano: CV do tempo até a falha (por CHR) e do tempo de recuperação dentro das tolerâncias da FID-00
+    (FID-01 do TCC) e o MESMO conjunto de CHRs reprovados em todas as repetições."""
+    runs = [r for r in records if r.get("id") == "REDE-02"]
+    fail_sets, per_chr, recov = [], {}, []
+    for r in runs:
+        res = r.get("results", {})
+        ttf = res.get("time_to_failure_s") or {}
+        fail_sets.append(tuple(sorted(ttf)))
+        for n, v in ttf.items():
+            per_chr.setdefault(n, []).append(v)
+        if res.get("recovery_s") is not None:
+            recov.append(res["recovery_s"])
+
+    def cv(xs: List[float]) -> Optional[float]:
+        if len(xs) < 2 or not statistics.mean(xs):
+            return None
+        return round(100 * statistics.pstdev(xs) / statistics.mean(xs), 2)
+
+    return {"n": len(runs), "same_failed_set": len(set(fail_sets)) <= 1, "failed_sets": sorted(set(fail_sets)),
+            "time_to_failure": {n: {"median": statistics.median(v), "cv_pct": cv(v), "n": len(v)}
+                                for n, v in sorted(per_chr.items())},
+            "recovery": {"median": statistics.median(recov) if recov else None, "cv_pct": cv(recov), "n": len(recov)}}
 
 
 def render_campaign(c: Dict[str, Any]) -> List[str]:
@@ -334,7 +406,7 @@ def render_campaign(c: Dict[str, Any]) -> List[str]:
             ("ratio_target", "G/C alvo"), ("link", "Enlace"), ("ratio", "G/C real"), ("pool_at_scarcity", "Pool"),
             ("predicted_empty_s", "Zera previsto (s)"), ("observed_empty_s", "Zera observado (s)"),
             ("first_down_s", "Cai (s)"), ("recovered_after_restore_s", "Volta (s)"), ("up_fraction", "Fração no ar"),
-            ("ppk_violations", "Sem PPK"), ("outcome", "Resultado")])
+            ("ppk_violations", "Sem PPK"), ("refill_blind", "Gerador não repõe"), ("outcome", "Resultado")])
     if c.get("seg07"):
         lines += ["### SEG-07 — pool esvaziado por credencial de SAE", ""] + table(c["seg07"], [
             ("lab", "Laboratório"), ("drained", "Chaves tomadas"), ("codes", "Respostas"), ("reused", "Reusadas"),
@@ -434,6 +506,33 @@ class Battery:
     def lab(self, topo: str):
         from qnetlab.lab import Lab
         return Lab(str(ROOT / topo), str(ROOT / self.args.workdir))
+
+    def wait_gns3(self, topo: str, tag: str) -> bool:
+        """Espera a API do GNS3 responder antes de recriar o laboratório. Na bateria de 21/12/2026 o GNS3 ficou ~1 h 45
+        sem responder e 9 repetições da REDE-02 queimaram no 'up'; agora a bateria espera até ``--gns3-wait-min``."""
+        if self.args.dry_run:
+            return True
+        probe = [sys.executable, "-c", "import sys; from qnetlab.lab import Lab; "
+                 "Lab(sys.argv[1], sys.argv[2]).client.version()", str(ROOT / topo), str(ROOT / self.args.workdir)]
+        deadline = time.time() + 60 * self.args.gns3_wait_min
+        waited = False
+        while True:
+            try:
+                res = self.runner(probe, cwd=ROOT, env={**os.environ, "PYTHONPATH": str(ROOT / "src")},
+                                  capture_output=True, text=True, timeout=120)
+                ok, why = res.returncode == 0, (res.stderr or res.stdout or "")[-160:]
+            except subprocess.TimeoutExpired:
+                ok, why = False, "tempo esgotado"
+            if ok:
+                if waited:
+                    self.note(f"{tag}: GNS3 voltou a responder", "CAMP", self.lab_name(topo), OK, {})
+                return True
+            if time.time() >= deadline:
+                return False
+            if not waited:
+                self.say(f"GNS3 sem responder ({why.strip()}); esperando até {self.args.gns3_wait_min} min")
+            waited = True
+            time.sleep(30)
 
     def lab_name(self, topo: str) -> str:
         from qnetlab.config import load_topology
@@ -654,8 +753,18 @@ class Battery:
         window = lab.topo.load.warmup_s + lab.topo.load.duration_s + 30
         per_rep: List[float] = []
         invalid: List[str] = []
+        govs = [g.strip() for g in (self.args.governor_ab or "").split(",") if g.strip()]
+        by_gov: Dict[str, List[float]] = {}
         for i in range(1, self.args.reps + 1):
             label = f"rep{i:02d}"
+            gov = govs[(i - 1) % len(govs)] if govs else None
+            if gov:                                             # FID-01 do TCC: regimes alternados na mesma sessão
+                import shlex
+                g = self.run(f"FID-00 {label} governador {gov}", "N2", env,
+                             shlex.split(self.args.governor_cmd.format(gov=gov)), timeout=60, mandatory=False)
+                if g.status != OK and not self.args.dry_run:
+                    invalid.append(f"{label}: não foi possível pôr o governador em {gov} (veja {g.log})")
+                    continue
             up = self.run(f"FID-00 {label} up", "N2", env,
                           self.q(["bench", "up"], topo, "--recreate", "--label", f"battery-{label}"),
                           timeout=1800, mandatory=False)
@@ -685,6 +794,9 @@ class Battery:
                     p50 = [p["rtt_p50_ms"] for p in probes if p.get("rtt_p50_ms") is not None]
                     per_rep.append(statistics.median(p50))
                     run.detail["rtt_p50_median_ms"] = round(statistics.median(p50), 3)
+                    if gov:
+                        by_gov.setdefault(gov, []).append(statistics.median(p50))
+                        run.detail["governor"] = gov
                 except (OSError, ValueError, statistics.StatisticsError):
                     invalid.append(f"{label}: sem summary.json")
                 sat = sorted((out / "bench").glob(f"battery-{label}-run-*.json"))
@@ -699,6 +811,13 @@ class Battery:
             return
         stats = rep_stats(per_rep)
         stats["invalid"] = invalid
+        if by_gov:
+            stats["by_governor"] = {g: rep_stats(v) for g, v in by_gov.items()}
+            if len(by_gov) == 2:
+                from qnetlab.telemetry.probes import paired_difference
+                (ga, va), (gb, vb) = sorted(by_gov.items())
+                n = min(len(va), len(vb))
+                stats["governor_difference"] = {"a": ga, "b": gb, **paired_difference(va[:n], vb[:n])}
         stats["summary"] = (f"{stats.get('n', 0)} repetições com dados; p50 mediano {stats.get('p50_median_ms')} ms, "
                             f"CV {stats.get('cv_pct')} %; {len(invalid)} com ressalva") if per_rep else "nenhuma repetição válida"
         self.extra["fid00"] = stats
@@ -706,7 +825,8 @@ class Battery:
                   mandatory=True)
 
     def scale(self) -> None:
-        for topo in SCALE_ENVS:
+        envs = SCALE_ENVS + (["topologies/ring12.yaml"] if self.args.scale_ring12 else [])
+        for topo in envs:
             env = self.lab_name(topo)
             if not self.ensure_only(topo, "N3"):
                 continue
@@ -732,6 +852,16 @@ class Battery:
             return
         end = time.time() + hours * 3600
         oks, fails = 0, []
+        caps: List[Tuple[str, "subprocess.Popen[bytes]"]] = []
+        if self.args.soak_capture:                              # Fase 5: separa antecipação e colisões de rekey
+            lab = self.lab(topo)
+            (self.out / env).mkdir(parents=True, exist_ok=True)
+            for t in lab.plan.tunnels:
+                if t.protected:
+                    argv = self.q(["capture", "run"], topo, t.a, t.b, "--kind", "ring", "--duration",
+                                  str(int(hours * 3600)), "--label", "soak")
+                    log = open(self.out / env / f"soak-capture-{t.name}.log", "w")
+                    caps.append((t.name, subprocess.Popen(argv, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT)))
         while time.time() < end:
             st, rep = self.verify(f"soak verify {time.strftime('%H%M')}", "N3", topo, timeout=120, mandatory=False)
             if rep.get("_ok"):
@@ -740,8 +870,32 @@ class Battery:
                 fails.append({"at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
                               "failed": (rep.get("_summary") or {}).get("failed")})
             time.sleep(max(0.0, min(600.0, end - time.time())))
+        rekeys = {}
+        for name, proc in caps:
+            try:
+                proc.wait(timeout=600)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+        if caps:
+            from qnetlab.telemetry.ike import ike_messages, pair_exchanges, rekey_intervals, rekey_summary
+            capdir = ROOT / self.args.workdir / env / "captures"
+            for name, _ in caps:
+                a, b = name.split("-", 1)
+                files = sorted(capdir.glob(f"{a}-{b}-soak-*.pcap")) or sorted(capdir.glob(f"{b}-{a}-soak-*.pcap"))
+                if not files:
+                    rekeys[name] = {"error": "captura não encontrada"}
+                    continue
+                ex = pair_exchanges(ike_messages(files[-1]))
+                iv = rekey_intervals(ex)
+                side = [x for k, xs in iv.items() if k != "_tunnel" for x in xs]
+                rs = rekey_summary(ex)
+                rekeys[name] = {"count": rs["count"], "collisions": rs["collisions"], "unanswered": rs["unanswered"],
+                                "by_requester": rs["by_requester"],
+                                "median_interval_s": statistics.median(side) if side else None,
+                                "pcap": str(files[-1])}
         self.note("soak", "N3", env, OK if not fails else FAILED,
-                  {"summary": f"{oks} verify ok, {len(fails)} reprovados em {hours} h", "failures": fails}, mandatory=True)
+                  {"summary": f"{oks} verify ok, {len(fails)} reprovados em {hours} h", "failures": fails,
+                   "rekeys": rekeys}, mandatory=True)
 
     # ------------------------------------------------------------------ campanhas
     def campaigns(self) -> List[str]:
@@ -752,10 +906,19 @@ class Battery:
                 out.append(c)
         return out
 
+    def _wanted(self, tag: str) -> bool:
+        """``--validation-filter REGEX``: roda só as execuções de validação cuja etiqueta casa (reexecuções)."""
+        pat = self.args.validation_filter
+        return not pat or re.search(pat, tag) is not None
+
     def campaign_run(self, campaign: str, topo: str, files: Sequence[str], tag: str,
-                     env_extra: Optional[Dict[str, str]] = None) -> None:
+                     env_extra: Optional[Dict[str, str]] = None, marker: Optional[str] = None,
+                     disruptive: Optional[bool] = None) -> None:
         """Um experimento de campanha num laboratório recriado: up -> verify (portão) -> limpar filtros -> pytest."""
         env = self.lab_name(topo)
+        if not self.wait_gns3(topo, tag):
+            self.note(tag, "CAMP", env, FAILED, {"reason": f"GNS3 sem responder por {self.args.gns3_wait_min} min"})
+            return
         if not self.ensure_only(topo, "CAMP"):
             self.skip_rest(env, "CAMP", [tag], "conflito de projetos no GNS3")
             return
@@ -772,9 +935,12 @@ class Battery:
         self.run(f"{tag}: limpar filtros", "CAMP", env, self.q(["fault", "clear"], topo, "--all"), mandatory=False,
                  timeout=300)
         self._cleanup.append(("limpar filtros", self.q(["fault", "clear"], topo, "--all")))
-        marker = "campaign and disruptive" if campaign == "exaustao" else "campaign and not disruptive"
+        if disruptive is None:
+            disruptive = campaign == "exaustao"
+        if marker is None:
+            marker = "campaign and disruptive" if disruptive else "campaign and not disruptive"
         st = self.pytest(tag, "CAMP", topo, marker, list(files), mandatory=False,
-                         env_extra={"QNETLAB_CAMPAIGN": "1", "QNETLAB_DISRUPTIVE": "1" if campaign == "exaustao" else "0",
+                         env_extra={"QNETLAB_CAMPAIGN": "1", "QNETLAB_DISRUPTIVE": "1" if disruptive else "0",
                                     **(env_extra or {})})
         st.detail["campaign"] = campaign
         self.copy_artifacts(topo)
@@ -804,8 +970,22 @@ class Battery:
                     for ratio in ratios:
                         self.campaign_run("exaustao", r01_topo, r01, f"REDE-01 G/C={ratio} rep{rep:02d}",
                                           env_extra={"QNETLAB_REDE01_RATIOS": ratio})
+            elif camp in VALIDATION:
+                runs = [r for r in VALIDATION[camp] if self._wanted(r[0])]
+                rng.shuffle(runs)                                      # protocolo: ordem sorteada
+                for tag, topo, files, marker, disruptive, env_extra in runs:
+                    self.campaign_run(camp, topo, files, tag, env_extra=env_extra, marker=marker,
+                                      disruptive=disruptive)
+                if camp == "rede" and self._wanted("REDE-02"):
+                    topo, files = REDE02
+                    for rep in range(1, self.args.rede10_reps + 1):     # REDE-10: um laboratório recriado por repetição
+                        self.campaign_run(camp, topo, files, f"REDE-02 rep{rep:02d}",
+                                          marker="campaign and disruptive", disruptive=True)
+                    if not self.args.dry_run:
+                        self.extra["rede10"] = consolidate_rede10(load_evidence(self.out, self.t0))
             else:
-                self.note(f"campanha {camp}", "CAMP", "-", FAILED, {"reason": f"campanha desconhecida (use {', '.join(CAMPAIGNS)})"},
+                known = ", ".join([*CAMPAIGNS, *VALIDATION])
+                self.note(f"campanha {camp}", "CAMP", "-", FAILED, {"reason": f"campanha desconhecida (use {known})"},
                           mandatory=True)
         self.extra["campaign_meta"]["ipsec_orders"] = orders
         if not self.args.dry_run:
@@ -835,6 +1015,11 @@ class Battery:
             elif c == "exaustao":
                 lines.append(f"Campanha exaustao (REDE-06, SEG-07, REDE-01 G/C={self.args.rede01_ratios}) x "
                              f"{self.args.exhaustion_reps} (REDE-01: cerca de 1 h por razão)")
+            elif c in VALIDATION:
+                n = len([r for r in VALIDATION[c] if self._wanted(r[0])])
+                extra = (f" + REDE-02 x {self.args.rede10_reps} (REDE-10)"
+                         if c == "rede" and self._wanted("REDE-02") else "")
+                lines.append(f"Campanha {c}: {n} execuções, cada uma num laboratório recriado{extra}")
         return "\n".join(lines)
 
     def execute(self) -> int:
@@ -950,6 +1135,19 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--campaign-reps", type=int, default=3, help="repetições da campanha ipsec (padrão: 3)")
     ap.add_argument("--exhaustion-reps", type=int, default=1, help="repetições da campanha exaustao (padrão: 1)")
     ap.add_argument("--rede01-ratios", default="0.5,1.5", help="razões G/C do REDE-01 (padrão: %(default)s)")
+    ap.add_argument("--rede10-reps", type=int, default=10,
+                    help="REDE-10: repetições da REDE-02 revisada na campanha rede (padrão: 10)")
+    ap.add_argument("--validation-filter", default="", metavar="REGEX",
+                    help="campanhas de validação: roda só as execuções cuja etiqueta casa (ex.: 'REDE-0[235]|SEG')")
+    ap.add_argument("--gns3-wait-min", type=float, default=30,
+                    help="espera a API do GNS3 voltar até N min antes de cada execução de campanha (padrão: 30)")
+    ap.add_argument("--scale-ring12", action="store_true", help="N3: inclui o anel de 12 sites (REDE-07/DES-02)")
+    ap.add_argument("--soak-capture", action="store_true",
+                    help="N3: captura os enlaces de todos os túneis durante o soak (rekeys, colisões, antecipação)")
+    ap.add_argument("--governor-ab", default="",
+                    help="FID-00: alterna o governador da CPU entre as repetições, ex.: powersave,performance")
+    ap.add_argument("--governor-cmd", default="sudo -n cpupower frequency-set -g {gov}",
+                    help="comando que troca o governador ({gov} é substituído; padrão: %(default)s)")
     ap.add_argument("--seed", type=int, help="semente do sorteio da ordem das campanhas (padrão: derivada da hora)")
     ap.add_argument("--strict", action="store_true", help="achados conhecidos contam como falha")
     ap.add_argument("--teardown", action="store_true", help="derruba todos os laboratórios no fim")

@@ -116,11 +116,30 @@ def _check(name: str, value: float, lo: float, hi: float) -> int:
     return int(value)
 
 
+def ubridge_compensated_loss(loss_pct: float) -> int:
+    """Valor a pedir ao filtro ``packet_loss`` do GNS3 para obter ``loss_pct`` % de perda efetiva.
+
+    O ubridge descarta um pacote quando ``random() % 100 <= percentage`` (src/packet_filter.c): para um pedido de p %
+    a perda efetiva é (p + 1) %. Pedir p - 1 compensa o defeito quando p >= 1. Abaixo de 1 % não há como compensar
+    (pedir 0 dá 1 % de perda; o filtro só aceita inteiros)."""
+    p = int(round(loss_pct))
+    if p != loss_pct:
+        raise QNetLabError(f"loss_pct={loss_pct}: o filtro do GNS3 só aceita perdas inteiras")
+    if p < 1:
+        raise QNetLabError("perda < 1 % não pode ser compensada: o ubridge descarta 1 % mesmo com packet_loss=0")
+    return p - 1
+
+
 def build_filters(delay_ms: Optional[float] = None, jitter_ms: float = 0, loss_pct: Optional[float] = None,
                   corrupt_pct: Optional[float] = None, drop_every: Optional[int] = None,
-                  bpf: Optional[Sequence[str]] = None) -> Dict[str, List[Any]]:
-    """Monta o objeto ``filters`` do GNS3 (chaves: delay, packet_loss, corrupt, frequency_drop, bpf)."""
+                  bpf: Optional[Sequence[str]] = None, compensate_ubridge: bool = False) -> Dict[str, List[Any]]:
+    """Monta o objeto ``filters`` do GNS3 (chaves: delay, packet_loss, corrupt, frequency_drop, bpf).
+
+    ``compensate_ubridge``: pede ``loss_pct - 1`` ao filtro, para que a perda efetiva seja ``loss_pct``
+    (ver :func:`ubridge_compensated_loss`)."""
     f: Dict[str, List[Any]] = {}
+    if loss_pct is not None and compensate_ubridge:
+        loss_pct = ubridge_compensated_loss(loss_pct)
     if jitter_ms and delay_ms is None:
         raise QNetLabError("jitter exige delay (o GNS3 aplica atraso ± jitter).")
     if delay_ms is not None:

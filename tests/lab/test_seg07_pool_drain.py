@@ -8,10 +8,12 @@ que não há. É o pior caso realista: uma credencial de SAE vazada ou um SAE co
 O que se verifica:
 
 * o KME responde ao pool vazio com o código da ETSI GS QKD 014 (503), nunca com chave repetida ou vazia;
-* nenhuma chave entregue ao atacante é entregue **também** a um SAE legítimo. Pela análise do KMS-sim
-  (``docker/node/kme/main.py``), ``enc_keys`` marca a chave como usada só no KME que a entregou; o KME par continua com
-  ela ``synchronized`` e pode entregá-la ao roteador da outra ponta num rekey iniciado por lá. Esse seria um achado de
-  segurança do simulador (reúso de chave conhecida pelo atacante);
+* nenhuma chave entregue ao atacante é entregue **também** a um SAE legítimo. Antes da correção C1 do KMS-sim,
+  ``enc_keys`` marcava a chave como usada só no KME que a entregou; o KME par continuava com ela ``synchronized`` e a
+  entregava ao roteador da outra ponta num rekey iniciado por lá (achado da campanha de 08/12/2026: 6 de 12). Com a
+  C1, ``enc_keys`` reserva a chave no KME par antes de entregá-la, e este teste é a repetição que confirma a correção
+  (SEG-02 do TCC). Para que o reúso PUDESSE aparecer, o roteador do lado não atacado precisa iniciar rekeys durante
+  o ataque: a evidência registra quantos ``enc_keys`` legítimos houve no KME par na janela;
 * o túnel nunca fica estabelecido sem PPK durante o ataque (falha fechada) e volta depois que o ataque para.
 
     export QNETLAB_TOPOLOGY=topologies/ring4-scarce.yaml     # pool pequeno: o ataque esvazia em segundos

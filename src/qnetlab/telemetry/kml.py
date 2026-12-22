@@ -268,37 +268,63 @@ class KmlSampler:
 
 # ============================================================================================ ajuste
 def retune_kme(docker: Any, faults: Any, kme_name: str, params: Mapping[str, Any], restart: bool = True,
-               wait_s: float = 10.0) -> Dict[str, Any]:
-    """Altera ``peer_sync`` no ``kme_config.yaml`` do contêiner e reinicia o KME. Devolve os valores anteriores
-    (para restaurar com outra chamada). O pool continua no sqlite (``/opt/kme/data``), que fica no contêiner."""
+               ready_timeout: float = 60.0) -> Dict[str, Any]:
+    """Altera ``peer_sync`` no ``kme_config.yaml`` do contêiner e reinicia o KME com **stop + start**. Devolve os
+    valores anteriores (para restaurar com outra chamada). O pool continua no sqlite (``/opt/kme/data``).
+
+    Não usa ``restart`` (``reload`` do GNS3): na bateria de 08/12/2026, os KMEs recarregados assim pararam de
+    sincronizar e de atender os CHRs (pools congelados, túneis fora até o fim), enquanto stop + start é o caminho já
+    validado pelo HAB-02 e pelo REDE-02 (túneis de volta em ~10 s)."""
     out = docker.exec(kme_name, ["python3", "-c", RETUNE_SCRIPT, CONFIG_PATH, json.dumps(dict(params))], timeout=30)
     old = json.loads(out.strip().splitlines()[-1])
     if restart:
-        faults.node(kme_name, "restart")
-        time.sleep(wait_s)
+        faults.node(kme_name, "stop")
+        faults.node(kme_name, "start")
+        deadline = time.time() + ready_timeout
+        while True:
+            try:
+                docker.exec(kme_name, ["true"], timeout=15)
+                break
+            except QNetLabError:
+                if time.time() > deadline:
+                    raise
+                time.sleep(2)
     return old
 
 
 # ========================================================================================= análise
+def _side_series(samples: Sequence[Mapping[str, Any]], kme: str, peer_id: str):
+    sync, total = [], []
+    for s in samples:
+        p = ((s.get("pools") or {}).get(kme) or {})
+        st = p.get(peer_id) if isinstance(p, dict) else None
+        if isinstance(st, dict):
+            sync.append((s.get("ts"), st.get("synchronized", 0)))
+            total.append((s.get("ts"), sum(v for v in st.values() if isinstance(v, (int, float)))))
+    return sync, total
+
+
 def link_series(samples: Sequence[Mapping[str, Any]], link: KmaLink) -> Dict[str, List[Tuple[float, Any]]]:
     """Séries temporais de um enlace KMA a partir das amostras do :class:`KmlSampler`.
 
-    * ``pool``: chaves disponíveis no KME **gerador** para o outro KME (o pool que o túnel consome);
-    * ``generated``: total de chaves do par no gerador (disponíveis + usadas): sua inclinação é a geração real;
-    * ``received``: soma das chaves recebidas pelos dois CHRs do túnel / 2 (uma chave por rekey, vista dos 2 lados):
-      sua inclinação é o consumo real;
+    No KMS-sim cada KME do par tem a sua cópia das chaves: o ``enc_keys`` marca como usada só no KME de quem pede, e
+    o gerador decide repor olhando **só o próprio** pool (bateria de 08/12/2026). Por isso as duas pontas são
+    observadas:
+
+    * ``pool_a``/``pool_b``: chaves disponíveis em cada KME do par; ``pool``: o menor dos dois (o que acaba antes);
+    * ``generated``: total de chaves do par no gerador (disponíveis + usadas; linhas nunca são apagadas): sua
+      inclinação é a geração real;
+    * ``received``: média das chaves recebidas pelos dois CHRs do túnel: sua inclinação é o consumo real;
     * ``up``: túnel estabelecido nas duas pontas; ``ppk_ok``: nenhuma ponta estabelecida sem PPK.
     """
-    gen = link.generator
-    other_id = link.id_b if gen == link.kme_a else link.id_a
-    pool, generated, received, up, ppk_ok = [], [], [], [], []
+    pool_a, tot_a = _side_series(samples, link.kme_a, link.id_b)
+    pool_b, tot_b = _side_series(samples, link.kme_b, link.id_a)
+    generated = tot_a if link.generator == link.kme_a else tot_b
+    pb = dict(pool_b)
+    pool = [(t, min(v, pb[t])) for t, v in pool_a if t in pb]
+    received, up, ppk_ok = [], [], []
     for s in samples:
         ts = s.get("ts")
-        p = ((s.get("pools") or {}).get(gen) or {})
-        st = p.get(other_id) if isinstance(p, dict) else None
-        if isinstance(st, dict):
-            pool.append((ts, st.get("synchronized", 0)))
-            generated.append((ts, sum(v for v in st.values() if isinstance(v, (int, float)))))
         routers = s.get("routers") or {}
         rs = [routers.get(c) or {} for c in link.chrs]
         if rs and all(r.get("received") is not None for r in rs):
@@ -306,7 +332,8 @@ def link_series(samples: Sequence[Mapping[str, Any]], link: KmaLink) -> Dict[str
         if rs and all("established" in r for r in rs):
             up.append((ts, all(r["established"] for r in rs)))
             ppk_ok.append((ts, not any(r.get("established") and r.get("ppk") is False for r in rs)))
-    return {"pool": pool, "generated": generated, "received": received, "up": up, "ppk_ok": ppk_ok}
+    return {"pool": pool, "pool_a": pool_a, "pool_b": pool_b, "generated": generated, "received": received,
+            "up": up, "ppk_ok": ppk_ok}
 
 
 def _between(series: Sequence[Tuple[float, Any]], t0: float, t1: float) -> List[Tuple[float, Any]]:
@@ -320,19 +347,37 @@ def first_time(series: Sequence[Tuple[float, Any]], pred: Callable[[Any], bool],
     return None
 
 
+def refill_blind(series: Mapping[str, List[Tuple[float, Any]]], link: KmaLink, t0: float, t1: float,
+                 threshold: Optional[int], min_drop: int = 3) -> bool:
+    """Achado do KMS-sim: o gerador fica com o pool cheio (não repõe) enquanto o pool do outro KME cai."""
+    if threshold is None:
+        return False
+    gen_pool = series["pool_a"] if link.generator == link.kme_a else series["pool_b"]
+    other = series["pool_b"] if link.generator == link.kme_a else series["pool_a"]
+    g = [v for _, v in _between(gen_pool, t0, t1)]
+    o = [v for _, v in _between(other, t0, t1)]
+    if len(g) < 3 or len(o) < 3:
+        return False
+    full = sum(1 for v in g if v >= threshold - 1) / len(g)
+    return full >= 0.8 and (max(o) - min(o)) >= min_drop and o[-1] < o[0]
+
+
 def analyze_exhaustion(samples: Sequence[Mapping[str, Any]], link: KmaLink, t_warm: float, t_scarce: float,
-                       t_restore: Optional[float], t_end: float) -> Dict[str, Any]:
+                       t_restore: Optional[float], t_end: float, threshold: Optional[int] = None) -> Dict[str, Any]:
     """REDE-01 para um enlace: taxas reais, previsão e tempos observados entre a escassez e a restauração.
 
     * demanda ``C``: consumo do túnel no aquecimento (``t_warm`` .. ``t_scarce``), quando ainda sobra chave: depois
       que o pool zera, o consumo observado cai para a geração e deixaria de medir a demanda;
-    * geração ``G``: inclinação do total de chaves do par no gerador durante a escassez;
+    * geração ``G``: inclinação do total de chaves do par no gerador durante a escassez (0 é um valor válido);
+    * ``pool``: o menor dos pools das duas pontas; a previsão usa o valor no início da escassez;
     * tempos em segundos desde ``t_scarce`` (o instante em que o KME passou a gerar menos)."""
     s = link_series(samples, link)
     stop = t_restore if t_restore is not None else t_end
     win_gen = _between(s["generated"], t_scarce + 30, stop)        # 30 s: o KME reiniciando não conta
     g, c = rate(win_gen), rate(_between(s["received"], t_warm, t_scarce))
     c_during = rate(_between(s["received"], t_scarce, stop))
+    if g is not None and g < 0:
+        g = 0.0                                                     # ruído: linhas nunca somem
     pool0 = next((v for t, v in s["pool"] if t >= t_scarce), None)
     t_empty = first_time(s["pool"], lambda v: v == 0, t_scarce)
     t_down = first_time(s["up"], lambda v: v is False, t_scarce)
@@ -344,15 +389,19 @@ def analyze_exhaustion(samples: Sequence[Mapping[str, Any]], link: KmaLink, t_wa
     pred = predicted_exhaustion_s(pool0, g, c) if None not in (pool0, g, c) else None
     rel = lambda t: None if t is None else round(t - t_scarce, 1)  # noqa: E731
     win_up = _between(s["up"], t_scarce, stop)
+    last = lambda ser: (ser[-1][1] if ser else None)                # noqa: E731
     return {
         "link": link.label, "tunnel": link.tunnel, "generator": link.generator,
         "gen_per_min": None if g is None else round(60 * g, 3), "cons_per_min": None if c is None else round(60 * c, 3),
         "cons_during_scarcity_per_min": None if c_during is None else round(60 * c_during, 3),
-        "ratio": None if not g or not c else round(g / c, 3),
+        "ratio": None if g is None or not c else round(g / c, 3),
         "pool_at_scarcity": pool0, "predicted_empty_s": None if pred is None else round(pred, 1),
         "observed_empty_s": rel(t_empty), "first_down_s": rel(t_down),
         "recovered_after_restore_s": None if (t_back is None or t_restore is None) else round(t_back - t_restore, 1),
         "up_fraction": None if not win_up else round(sum(1 for _, v in win_up if v) / len(win_up), 3),
         "ppk_violations": sum(1 for _, v in s["ppk_ok"] if v is False),
+        "pools_at_end": {link.kme_a: last(_between(s["pool_a"], t_scarce, stop)),
+                         link.kme_b: last(_between(s["pool_b"], t_scarce, stop))},
+        "refill_blind": refill_blind(s, link, t_warm, stop, threshold),
         "samples": len(s["pool"]),
     }

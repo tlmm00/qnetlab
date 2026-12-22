@@ -296,3 +296,44 @@ def test_consolidate_campaign_des06_paired_overhead_and_rede06():
     assert (r06["lifetime"], r06["keys_per_rekey"], r06["collisions"], r06["longest_outage_s"]) == ("15s", 1.2, 2, 0.2)
     lines = "\n".join(B.render_campaign(c))
     assert "Sobrecarga pareada" in lines and "REDE-06" in lines
+
+
+# ------------------------------------------------------------------------------- validação (plano de ação)
+def test_validation_campaigns_plan_one_recreated_lab_per_run(tmp_path):
+    bat = B.Battery(_args(tmp_path, "--dry-run", "--only", "none", "--campaign", "fidelidade,segurança,rede",
+                          "--rede10-reps", "3", "--seed", "3"), runner=lambda *a, **k: None)
+    assert bat.execute() == 0
+    ups = [s.name for s in bat.steps if s.name.endswith("up --recreate")]
+    expected = sum(len(v) for v in B.VALIDATION.values()) + 3
+    assert len(ups) == expected
+    assert len([n for n in ups if n.startswith("REDE-02 rep")]) == 3
+    assert any(n.startswith("FID-04 ring4-life30s") for n in ups) and any(n.startswith("SEG disruptivos") for n in ups)
+
+
+def test_validation_files_and_topologies_exist():
+    for runs in B.VALIDATION.values():
+        for _tag, topo, files, _m, _d, _e in runs:
+            assert (ROOT / topo).exists(), topo
+            for f in files:
+                assert (ROOT / f.split("::")[0]).exists(), f
+    assert (ROOT / B.REDE02[0]).exists()
+
+
+def test_consolidate_rede10_reports_cv_and_failed_sets():
+    recs = [{"id": "REDE-02", "results": {"time_to_failure_s": {"MKT21": t, "MKT12": t + 30}, "recovery_s": r}}
+            for t, r in ((300, 10), (330, 12), (315, 11))]
+    recs.append({"id": "REDE-02", "results": {"time_to_failure_s": {"MKT21": 310}, "recovery_s": 9}})
+    c = B.consolidate_rede10(recs)
+    assert c["n"] == 4 and c["same_failed_set"] is False
+    assert c["time_to_failure"]["MKT21"]["n"] == 4 and c["time_to_failure"]["MKT21"]["cv_pct"] < 5
+    assert c["recovery"]["median"] == 10.5
+
+
+def test_validation_filter_reruns_only_the_matching_runs(tmp_path):
+    bat = B.Battery(_args(tmp_path, "--dry-run", "--only", "none", "--campaign", "fidelidade,seguranca,rede",
+                          "--rede10-reps", "2", "--validation-filter", "REDE-0[23]|SEG disruptivos|FID-03 ring4$",
+                          "--seed", "5"), runner=lambda *a, **k: None)
+    assert bat.execute() == 0
+    ups = sorted(s.name for s in bat.steps if s.name.endswith("up --recreate"))
+    assert ups == ["FID-03 ring4: up --recreate", "REDE-02 rep01: up --recreate", "REDE-02 rep02: up --recreate",
+                   "REDE-03: up --recreate", "SEG disruptivos: up --recreate"]

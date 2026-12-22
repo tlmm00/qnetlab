@@ -14,8 +14,16 @@ Endpoints:
   POST /api/v1/keys/<master_SAE_ID>/dec_keys  (slave SAE — retrieve by key ID)
   GET  /api/v1/keys/<master_SAE_ID>/dec_keys  (slave SAE — single key_ID in URL)
 
-KMA Internal Endpoint:
-  POST /api/v1/kma/sync        - Internal endpoint for KMA key synchronization
+KMA Internal Endpoints (peer KMEs only, mTLS):
+  POST /api/v1/kma/sync        - key synchronization (generator -> peer)
+  POST /api/v1/kma/reserve     - reserve a key at the peer before enc_keys delivers it (single use)
+  GET  /api/v1/kma/pool        - number of keys still available for the calling peer
+
+Key life cycle (kma_keys.status):
+  synchronized -> pending (local claim while the peer is asked) -> used (delivered to the master SAE)
+  synchronized -> reserved (peer side, waiting for the slave SAE)  -> used (delivered by dec_keys)
+  pending/synchronized -> discarded (the peer had already handed the key out; never delivered here)
+Every key is delivered at most once on each side, and only to the SAEs recorded in the reservation.
 """
 
 import argparse
@@ -94,6 +102,33 @@ MAX_KEYS_PER_REQUEST   = 128
 # Synchronization lock to prevent multiple sync threads running simultaneously
 SYNC_LOCK = threading.Lock()
 
+# Serialises the local claim of a key in enc_keys (sqlite has no SELECT ... FOR UPDATE)
+CLAIM_LOCK = threading.Lock()
+
+
+def _ksa_option(name: str, default):
+    """Options of the KSA layer (``ksa:`` section of the config; all optional)."""
+    return (CFG.get("ksa") or {}).get(name, default)
+
+
+def _local_saes() -> set:
+    """SAE IDs (certificate CNs) attached to this KME in ``kme_topology``."""
+    return set(CFG["kme_topology"].get(KME_ID, {}).get("connected_saes", []) or [])
+
+
+def _sae_authorised(sae_id: str) -> bool:
+    """ETSI GS QKD 014 §4: the KME serves only the SAEs attached to it (identified by the mTLS certificate)."""
+    if not _ksa_option("enforce_sae_authorization", True):
+        return True
+    return sae_id in _local_saes()
+
+
+def _kma_peer_authorised(peer_cn: str) -> bool:
+    """KMA endpoints answer only peer KMEs configured in ``peer_sync.peers`` (CN = KME ID)."""
+    if not _ksa_option("enforce_sae_authorization", True):
+        return True
+    return peer_cn in (CFG["peer_sync"].get("peers") or {})
+
 # ── Flask app ─────────────────────────────────────────────────────────────────
 app = Flask(__name__)
 
@@ -169,6 +204,14 @@ def init_db():
                 status TEXT NOT NULL
             )
         """)
+        # Columns added by the single-use fix (old databases are migrated in place; the pool survives)
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(kma_keys)").fetchall()}
+        for col in ("master_sae_id", "slave_sae_id", "updated_at"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE kma_keys ADD COLUMN {col} TEXT")
+        # A 'pending' claim left behind by a crash goes back to the pool: the peer either never saw it or
+        # reserved it, and a later reservation attempt resolves the second case as 'discarded'.
+        conn.execute("UPDATE kma_keys SET status='synchronized' WHERE status='pending'")
         conn.commit()
 
     log.info("Database initialised at %s", _db_path())
@@ -361,6 +404,50 @@ def sync_key_with_peer(peer_id: str, peer_cfg: dict, timeout_s: float) -> bool:
         log.exception("Unexpected error during sync with %s", peer_id)
         return False
 
+def _peer_request(peer_cfg: dict, path: str, payload: Optional[dict], timeout_s: float):
+    """mTLS request to a peer KME. Returns (status, json body); raises on network errors."""
+    url = f"{peer_cfg['base_url']}{path}"
+    data = json.dumps(payload).encode() if payload is not None else None
+    req = urllib.request.Request(url, data=data, headers={"Content-Type": "application/json"},
+                                 method="POST" if data is not None else "GET")
+    try:
+        with urllib.request.urlopen(req, context=_build_fresh_ssl_context(peer_cfg), timeout=timeout_s) as resp:
+            body = resp.read().decode()
+            return resp.status, (json.loads(body) if body else {})
+    except urllib.error.HTTPError as e:
+        body = e.read().decode() if e.fp else ""
+        try:
+            return e.code, (json.loads(body) if body else {})
+        except ValueError:
+            return e.code, {"message": body}
+
+
+def get_peer_pool_count(peer_id: str, peer_cfg: dict, timeout_s: float) -> Optional[int]:
+    """Keys the peer still has available for this link (None if it cannot be asked)."""
+    try:
+        status, body = _peer_request(peer_cfg, "/api/v1/kma/pool", None, timeout_s)
+        if status == 200 and isinstance(body.get("available"), int):
+            return body["available"]
+        log.warning("Pool query to %s returned %s", peer_id, status)
+    except Exception:
+        log.warning("Pool query to %s failed", peer_id, exc_info=True)
+    return None
+
+
+def replenish_decision(local_count: int, peer_count: Optional[int], threshold: int) -> int:
+    """How many keys the generator creates in this iteration (at most 10).
+
+    The decision looks at BOTH pools of the pair: consumption is recorded in the KME whose SAE initiated the
+    rekey, which is often the peer. With single-use reservations both pools shrink together, but the peer may
+    still be lower (keys discarded after a race, a peer restarted with an older database), so the lower one wins.
+    When the peer cannot be asked, the local pool decides (the previous behaviour).
+    """
+    level = local_count if peer_count is None else min(local_count, peer_count)
+    if level >= threshold:
+        return 0
+    return min(10, threshold - level)
+
+
 def kma_sync_task():
     """Background task to proactively synchronize keys with peer KMEs."""
     log.info("KMA Sync background task started. Thread ID: %s", threading.current_thread().ident)
@@ -412,19 +499,19 @@ def kma_sync_task():
                         log.warning("No configuration found for peer %s", peer_id)
                         continue
 
-                    # Check current key count
+                    # Check the key count of BOTH pools of the pair
                     current_count = get_key_count_for_peer(peer_id)
-                    log.debug("Current synchronized key count for %s: %d (threshold: %d)",
-                             peer_id, current_count, sync_threshold)
+                    peer_count = get_peer_pool_count(peer_id, peer_cfg, timeout_s)
+                    log.debug("Synchronized keys for %s: local %d, peer %s (threshold: %d)",
+                             peer_id, current_count, peer_count, sync_threshold)
 
-                    if current_count >= sync_threshold:
+                    keys_to_generate = replenish_decision(current_count, peer_count, sync_threshold)
+                    if keys_to_generate == 0:
                         log.debug("Key count for %s is at threshold, skipping sync", peer_id)
                         continue
 
-                    # Calculate how many keys to generate
-                    keys_to_generate = min(10, sync_threshold - current_count)
-                    log.info("Generating %d keys for peer %s (current: %d, threshold: %d)",
-                            keys_to_generate, peer_id, current_count, sync_threshold)
+                    log.info("Generating %d keys for peer %s (local: %d, peer: %s, threshold: %d)",
+                            keys_to_generate, peer_id, current_count, peer_count, sync_threshold)
 
                     success_count = 0
                     for attempt in range(keys_to_generate):
@@ -484,6 +571,11 @@ def kma_sync():
         if not all([qkd_key_id, peer_kme_id, counter is not None, hash_value]):
             return jsonify({"message": "Missing required fields"}), 400
 
+        caller = request.environ.get("SSL_CLIENT_CN", "unknown")
+        if _ksa_option("enforce_sae_authorization", True) and caller != peer_kme_id:
+            log.warning("KMA sync: certificate CN %s does not match peer_kme_id %s", caller, peer_kme_id)
+            return jsonify({"message": "KMA peer not authorised"}), 401
+
         log.info("Received sync request from %s (counter: %d, key_id: %s)",
                 peer_kme_id, counter, qkd_key_id[:8])
 
@@ -528,10 +620,51 @@ def kma_sync():
         log.exception("Error in kma_sync endpoint: %s", e)
         return jsonify({"message": "Internal server error"}), 500
 
+# ── Route: KMA reservation (single use across the pair) ──────────────────────
+@app.route("/api/v1/kma/reserve", methods=["POST"])
+def kma_reserve():
+    """The peer KME is about to deliver ``key_ID`` to its master SAE: take it out of this pool.
+
+    200 -> the key was available here and is now 'reserved' for ``slave_SAE_ID`` (only that SAE gets it via
+    dec_keys). 409 -> the key was already handed out (or claimed) on this side; the caller must discard it.
+    """
+    caller = request.environ.get("SSL_CLIENT_CN", "unknown")
+    if not _kma_peer_authorised(caller):
+        return jsonify({"message": "KMA peer not authorised"}), 401
+    body = request.get_json(silent=True) or {}
+    kid, master, slave = body.get("key_ID"), body.get("master_SAE_ID"), body.get("slave_SAE_ID")
+    if not all([kid, master, slave]):
+        return jsonify({"message": "Missing required fields"}), 400
+    with CLAIM_LOCK, get_db() as conn:
+        cur = conn.execute(
+            "UPDATE kma_keys SET status='reserved', master_sae_id=?, slave_sae_id=?, updated_at=? "
+            "WHERE key_id=? AND peer_kme_id=? AND status='synchronized'",
+            (master, slave, time.time(), kid, caller),
+        )
+        conn.commit()
+        if cur.rowcount == 1:
+            log.info("KMA reserve: key %s reserved for %s (master %s, peer %s)", kid[:8], slave, master, caller)
+            return jsonify({"message": "Reserved", "available": get_key_count_for_peer(caller)}), 200
+    log.warning("KMA reserve: key %s not available here (peer %s)", kid[:8], caller)
+    return jsonify({"message": "Key not available", "available": get_key_count_for_peer(caller)}), 409
+
+
+@app.route("/api/v1/kma/pool", methods=["GET"])
+def kma_pool():
+    """Keys still available here for the calling peer's link (used by the generator to replenish)."""
+    caller = request.environ.get("SSL_CLIENT_CN", "unknown")
+    if not _kma_peer_authorised(caller):
+        return jsonify({"message": "KMA peer not authorised"}), 401
+    return jsonify({"peer_kme_id": caller, "available": get_key_count_for_peer(caller)}), 200
+
+
 # ── Route: GET status (KSA Layer) ───────────────────────────────────────────────
 @app.route("/api/v1/keys/<slave_sae_id>/status", methods=["GET"])
 def get_status(slave_sae_id):
     master_sae_id = request.environ.get("SSL_CLIENT_CN", "unknown")
+    if not _sae_authorised(master_sae_id):
+        log.warning("GET status: SAE %s is not attached to %s", master_sae_id, KME_ID)
+        return jsonify({"message": "SAE not authorised on this KME"}), 401
     stored = count_stored_keys(master_sae_id, slave_sae_id)
 
     # ETSI 014: target_KME_ID represents the target KME for the specified slave SAE
@@ -559,10 +692,30 @@ def get_status(slave_sae_id):
     }), 200
 
 
+def _set_status(kid: str, status: str, clear_owner: bool = False) -> None:
+    with get_db() as conn:
+        if clear_owner:
+            conn.execute("UPDATE kma_keys SET status=?, master_sae_id=NULL, slave_sae_id=NULL, updated_at=? "
+                         "WHERE key_id=?", (status, time.time(), kid))
+        else:
+            conn.execute("UPDATE kma_keys SET status=?, updated_at=? WHERE key_id=?", (status, time.time(), kid))
+        conn.commit()
+
+
+def _rollback_delivered(keys_out: list) -> None:
+    """A multi-key request that fails part-way delivers nothing: keys already reserved at the peer cannot be
+    returned to the pool (the peer holds them for the slave SAE), so they are discarded on this side."""
+    for k in keys_out:
+        _set_status(k["key_ID"], "discarded")
+
+
 # ── Route: enc_keys (KSA Layer - master SAE requests new keys) ────────────────
 @app.route("/api/v1/keys/<slave_sae_id>/enc_keys", methods=["GET", "POST"])
 def enc_keys(slave_sae_id):
     master_sae_id = request.environ.get("SSL_CLIENT_CN", "unknown")
+    if not _sae_authorised(master_sae_id):
+        log.warning("enc_keys: SAE %s is not attached to %s", master_sae_id, KME_ID)
+        return jsonify({"message": "SAE not authorised on this KME"}), 401
 
     body = {}
     if request.method == "POST" and request.is_json:
@@ -598,32 +751,64 @@ def enc_keys(slave_sae_id):
     if key_size != DEFAULT_KEY_SIZE_BITS:
         return jsonify({"message": f"size must be {DEFAULT_KEY_SIZE_BITS} bits for KMA sync"}), 400
 
-    keys_out = []
     with get_db() as conn:
         route = conn.execute("SELECT peer_kme_id FROM sae_routes WHERE sae_id=?", (slave_sae_id,)).fetchone()
-        if not route:
-            return jsonify({"message": "No KMA route found for slave SAE"}), 400
+    if not route:
+        return jsonify({"message": "No KMA route found for slave SAE"}), 400
+    peer_kme_id = route["peer_kme_id"]
 
-        peer_kme_id = route["peer_kme_id"]
+    peer_cfg = (CFG["peer_sync"].get("peers") or {}).get(peer_kme_id)
+    if peer_cfg is None:
+        return jsonify({"message": "No KMA link configured for the slave SAE's KME"}), 400
+    timeout_s = CFG["peer_sync"].get("request_timeout_ms", 5000) / 1000.0
+    # The two KMEs of a pair pick from opposite ends of the pool, so concurrent rekeys started on both sides
+    # rarely claim the same key (if they do, both reservations fail and the key is discarded on both sides).
+    order = "ASC" if KME_ID < peer_kme_id else "DESC"
+    max_attempts = int(_ksa_option("max_reserve_attempts", 8))
 
-        for _ in range(number):
-            row = conn.execute(
-                "SELECT key_id, key_data FROM kma_keys WHERE peer_kme_id=? AND status='synchronized' LIMIT 1",
-                (peer_kme_id,)
-            ).fetchone()
-
-            if not row:
-                conn.rollback()
-                return jsonify({"message": "Not enough synchronized KMA-keys available"}), 503
-
-            kid = row["key_id"]
-            kdat = row["key_data"]
-
-            # Mark the KMA-key as used (KSA layer taking ownership)
-            conn.execute("UPDATE kma_keys SET status='used' WHERE key_id=?", (kid,))
-            keys_out.append({"key_ID": kid, "key": kdat})
-
-        conn.commit()
+    keys_out = []
+    for _ in range(number):
+        delivered = None
+        for _attempt in range(max_attempts):
+            with CLAIM_LOCK, get_db() as conn:
+                row = conn.execute(
+                    f"SELECT key_id, key_data FROM kma_keys WHERE peer_kme_id=? AND status='synchronized' "
+                    f"ORDER BY rowid {order} LIMIT 1",
+                    (peer_kme_id,),
+                ).fetchone()
+                if row is None:
+                    break
+                conn.execute("UPDATE kma_keys SET status='pending', master_sae_id=?, slave_sae_id=?, updated_at=? "
+                             "WHERE key_id=?", (master_sae_id, slave_sae_id, time.time(), row["key_id"]))
+                conn.commit()
+            kid, kdat = row["key_id"], row["key_data"]
+            try:
+                status, _ = _peer_request(peer_cfg, "/api/v1/kma/reserve",
+                                          {"key_ID": kid, "master_SAE_ID": master_sae_id,
+                                           "slave_SAE_ID": slave_sae_id}, timeout_s)
+            except Exception:
+                # Peer unreachable: fail closed. The key goes back to the pool (if the peer did reserve it and
+                # the answer was lost, the next attempt to reserve it gets 409 and discards it).
+                log.warning("enc_keys: peer %s unreachable while reserving %s", peer_kme_id, kid[:8], exc_info=True)
+                _set_status(kid, "synchronized", clear_owner=True)
+                _rollback_delivered(keys_out)
+                return jsonify({"message": "Peer KME unreachable; no key delivered"}), 503
+            if status == 200:
+                _set_status(kid, "used")
+                delivered = {"key_ID": kid, "key": kdat}
+                break
+            if status == 409:
+                log.warning("enc_keys: key %s already handed out by %s; discarded", kid[:8], peer_kme_id)
+                _set_status(kid, "discarded")
+                continue
+            log.error("enc_keys: peer %s answered %s to the reservation of %s", peer_kme_id, status, kid[:8])
+            _set_status(kid, "synchronized", clear_owner=True)
+            _rollback_delivered(keys_out)
+            return jsonify({"message": f"Peer KME refused the reservation ({status})"}), 503
+        if delivered is None:
+            _rollback_delivered(keys_out)
+            return jsonify({"message": "Not enough synchronized KMA-keys available"}), 503
+        keys_out.append(delivered)
 
     log.info("enc_keys: master=%s slave=%s peer_kme=%s count=%d",
              master_sae_id, slave_sae_id, peer_kme_id, number)
@@ -637,6 +822,9 @@ def enc_keys(slave_sae_id):
 @app.route("/api/v1/keys/<master_sae_id>/dec_keys", methods=["GET", "POST"])
 def dec_keys(master_sae_id):
     slave_sae_id = request.environ.get("SSL_CLIENT_CN", "unknown")
+    if not _sae_authorised(slave_sae_id):
+        log.warning("dec_keys: SAE %s is not attached to %s", slave_sae_id, KME_ID)
+        return jsonify({"message": "SAE not authorised on this KME"}), 401
 
     if request.method == "POST" and request.is_json:
         body = request.get_json(silent=True) or {}
@@ -653,25 +841,28 @@ def dec_keys(master_sae_id):
     keys_out = []
     missing  = []
 
-    with get_db() as conn:
+    with CLAIM_LOCK, get_db() as conn:
         for kid in requested_ids:
             row = conn.execute(
-                "SELECT key_data, status FROM kma_keys WHERE key_id=?",
+                "SELECT key_data, status, master_sae_id, slave_sae_id FROM kma_keys WHERE key_id=?",
                 (kid,)
             ).fetchone()
 
-            # The key is valid if it exists and is either 'synchronized' or 'used' (if master got it first)
-            if row is None or row["status"] not in ("synchronized", "used"):
+            # Single use: only a key that the peer KME reserved for THIS slave SAE (and this master SAE) can be
+            # retrieved, and only once. 'synchronized' keys were never handed out by the peer, and 'used' keys
+            # were already delivered.
+            if (row is None or row["status"] != "reserved" or row["slave_sae_id"] != slave_sae_id
+                    or row["master_sae_id"] != master_sae_id):
                 missing.append(kid)
             else:
                 keys_out.append({"key_ID": kid, "key": row["key_data"]})
                 conn.execute(
-                    "UPDATE kma_keys SET status='used' WHERE key_id=?", (kid,)
+                    "UPDATE kma_keys SET status='used', updated_at=? WHERE key_id=?", (time.time(), kid)
                 )
 
         if missing:
             conn.rollback()
-            log.warning("dec_keys: key(s) not found: %s", missing)
+            log.warning("dec_keys: key(s) not available for %s: %s", slave_sae_id, missing)
             # ETSI 014 required error response for missing keys
             return jsonify({"message": "one or more keys specified are not found on KME"}), 400
 
@@ -757,6 +948,9 @@ if __name__ == "__main__":
         ssl_context=ssl_ctx,
         request_handler=MtlsRequestHandler,
         use_reloader=False,
+        # Threaded: enc_keys waits for the peer's /kma/reserve while the peer may be waiting for ours (rekeys
+        # started on both ends of a tunnel); a single-threaded server would deadlock until the timeout.
+        threaded=True,
     )
 else:
     # When imported (e.g. for testing), set up a minimal logger

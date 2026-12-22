@@ -116,7 +116,8 @@ def test_background_ping_start_and_fetch(monkeypatch):
     d = FakeDocker(outputs=["", _ping_out([1, 2, 4], 4)])            # 1ª leitura: ainda sem resumo
     bp = BackgroundPing(d, "NODE1", "10.0.3.10", 0.01, 60, "rede01 l1").start()
     node, argv = d.detached[0]
-    assert node == "NODE1" and "> /tmp/qnetlab-ping-rede01_l1.log" in argv[2] and "-w 60" in argv[2]
+    assert node == "NODE1" and "-w 60" in argv[2]
+    assert "{ ping " in argv[2] and "echo __rc=$?; } > /tmp/qnetlab-ping-rede01_l1.log 2>&1" in argv[2]
     tl = bp.fetch(wait_s=30)
     assert tl.lost == 1 and [(o.first_seq, o.last_seq) for o in tl.outages] == [(3, 3)]
 
@@ -133,6 +134,7 @@ def test_iperf3_run_starts_one_shot_server_then_client(monkeypatch):
     d = FakeDocker()
     res = iperf3_run(d, "NODE2", "NODE1", "10.0.3.10", 10, udp_mbps=50)
     assert d.detached == [("NODE2", ["iperf3", "-s", "-1", "-p", "5201"])]
+    assert "'[i]perf3 -s'" in d.calls[0][1][2]                  # o pkill não pode casar com o próprio sh
     assert d.calls[-1][0] == "NODE1" and res["protocol"] == "UDP"
 
 
@@ -148,3 +150,40 @@ def test_paired_difference_detects_overhead_and_cancels_drift():
     assert not same["significant"] and same["ci"][0] < 0 < same["ci"][1]
     assert paired_difference([], []) == {"n": 0}
     assert paired_difference(tunnel, clear) == r                # semente fixa: reprodutível
+
+
+def test_background_ping_command_really_writes_ping_output_to_the_file(tmp_path):
+    """Roda o comando de verdade num sh, com um 'ping' falso no PATH: o arquivo precisa ter as respostas E o __rc."""
+    import os
+    import subprocess
+    fake = tmp_path / "bin" / "ping"
+    fake.parent.mkdir()
+    fake.write_text("#!/bin/sh\n"
+                    "echo '[1000.000000] 64 bytes from 10.0.3.10: icmp_seq=1 ttl=62 time=0.5 ms'\n"
+                    "echo '[1000.200000] 64 bytes from 10.0.3.10: icmp_seq=2 ttl=62 time=0.6 ms'\n"
+                    "echo '2 packets transmitted, 2 received, 0% packet loss'\nexit 0\n")
+    fake.chmod(0o755)
+
+    class ShDocker:
+        def exec_detached(self, node, argv):
+            subprocess.run(argv, check=True, env={**os.environ, "PATH": f"{fake.parent}:{os.environ['PATH']}"})
+
+        def exec(self, node, argv, timeout=60):
+            return subprocess.run(argv, capture_output=True, text=True).stdout
+
+    bp = BackgroundPing(ShDocker(), "NODE1", "10.0.3.10", 0.2, 5, f"t{os.getpid()}")
+    bp.path = str(tmp_path / "ping.log")
+    tl = bp.start().fetch(wait_s=5)
+    assert (tl.transmitted, tl.received) == (2, 2) and tl.rtt_ms == [0.5, 0.6]
+    assert "__rc=0" in (tmp_path / "ping.log").read_text()
+
+
+def test_iperf3_kill_pattern_does_not_kill_its_own_shell():
+    import shutil
+    import subprocess
+    if not shutil.which("pkill"):
+        pytest.skip("sem pkill")
+    ok = subprocess.run(["sh", "-c", "pkill -f '[i]perf3 -s' || true"], capture_output=True)
+    assert ok.returncode == 0
+    bad = subprocess.run(["sh", "-c", "pkill -f 'iperf3 -s' || true"], capture_output=True)
+    assert bad.returncode != 0                                  # o padrão antigo: o sh se matava

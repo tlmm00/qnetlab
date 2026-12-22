@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).parent))            # permite `import labt
 
 from qnetlab.errors import QNetLabError                    # noqa: E402
 from qnetlab.lab import Lab                                # noqa: E402
+from qnetlab.planids import thesis_id                      # noqa: E402
 
 _ENV_CACHE: Dict[str, Any] = {}
 TOPOLOGY_ENV = "QNETLAB_TOPOLOGY"
@@ -28,8 +29,8 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line("markers", "lab: exige um laboratório no ar (defina QNETLAB_TOPOLOGY)")
     config.addinivalue_line("markers", "disruptive: derruba enlaces/nós (o teardown restaura)")
     config.addinivalue_line("markers", "plan(id): ID do teste em docs/14-validation-test-plan.md")
-    config.addinivalue_line("markers", "campaign: experimento longo de campanha (DES-06/07, REDE-01/06, SEG-07); "
-                                       "só roda com -m campaign ou QNETLAB_CAMPAIGN=1")
+    config.addinivalue_line("markers", "campaign: experimento longo de campanha (DES-06/07, REDE-01/06/10, SEG-07, "
+                                       "FID-02/04); só roda com -m campaign ou QNETLAB_CAMPAIGN=1")
 
 
 def pytest_collection_modifyitems(config: pytest.Config, items: list) -> None:
@@ -119,7 +120,8 @@ class Evidence:
 
     def __init__(self, lab: Lab, test_id: str, nodeid: str, doc: str):
         self.lab, self.id, self.nodeid = lab, test_id, nodeid
-        self.data: Dict[str, Any] = {"id": test_id, "test": nodeid, "criterion": (doc or "").strip(),
+        self.data: Dict[str, Any] = {"id": test_id, "thesis_id": thesis_id(test_id), "test": nodeid,
+                                     "criterion": (doc or "").strip(),
                                      "started": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "results": {}}
         self.files: Dict[str, str] = {}
 

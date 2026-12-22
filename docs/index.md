@@ -28,6 +28,7 @@ reprodutível.
 | Contribuir, testar, estender | [12 — Guia de desenvolvimento](12-development.md) |
 | Saber o que ainda falta | [13 — Limitações e roteiro](13-limitations-roadmap.md) |
 | Planejar a validação do framework (fidelidade, segurança, rede, desempenho, utilidade) | [14 — Plano de validação](14-validation-test-plan.md) |
+| Executar os experimentos que faltam para concluir a validação (Cap. 6 do TCC) | [15 — Plano de ação da validação](15-validation-action-plan.md) |
 
 ## Mapa rápido (as 4 camadas)
 

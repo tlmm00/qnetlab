@@ -1,8 +1,14 @@
 """REDE-06 — sobrecarga de rekeys frequentes: consumo de chaves, CPU, colisões e interrupções.
 
-Para cada tempo de vida da Child SA (``QNETLAB_REDE06_LIFETIMES``, padrão "60s,30s,15s"), o teste muda a proposta
-``qkd-prop`` de todos os CHRs pelo REST, espera duas renovações e mede por uma janela de ``max(10 x tempo de vida,
-180 s)``:
+Método revisado (Fase 5 do plano de ação): o padrão de ``QNETLAB_REDE06_LIFETIMES`` é ``deployed``, que mede o
+tempo de vida da topologia IMPLANTADA, sem mexer na proposta. Uma variante por tempo de vida é implantada do zero
+(``ring4-scarce.yaml`` = 60 s, ``ring4-scarce-life30s.yaml``, ``ring4-scarce-life15s.yaml``; a bateria faz isso com
+``--campaign rede``). Motivo: mudar o ``lifetime`` da proposta pelo REST com o laboratório no ar interrompeu o
+tráfego de todos os túneis durante toda a janela (534 s) na campanha de 09/12/2026 (achado do RouterOS).
+
+O modo antigo continua disponível com uma lista explícita (``QNETLAB_REDE06_LIFETIMES=60s,30s,15s``): o teste muda a
+proposta ``qkd-prop`` de todos os CHRs pelo REST, espera duas renovações e mede por uma janela de
+``max(10 x tempo de vida, 180 s)``:
 
 * chaves QKD recebidas por túnel (``total-keys-received``) e chaves por rekey (rekeys contados na captura de um enlace);
 * colisões de rekey (pedidos dos dois lados com menos de 2 s);
@@ -29,7 +35,7 @@ from qnetlab.telemetry.ike import ike_messages, pair_exchanges, rekey_summary
 from qnetlab.telemetry.kml import KmlProbe
 from qnetlab.telemetry.probes import BackgroundPing
 
-LIFETIMES = env_list("QNETLAB_REDE06_LIFETIMES", "60s,30s,15s", str)
+LIFETIMES = env_list("QNETLAB_REDE06_LIFETIMES", "deployed", str)
 PING_INTERVAL_S = 0.01
 MAX_OUTAGE_S = 1.0                # critério: nenhuma interrupção >= 1 s em nenhum túnel
 MAX_WINDOW_S = 900
@@ -40,6 +46,8 @@ pytestmark = [pytest.mark.campaign, pytest.mark.disruptive, pytest.mark.plan("RE
 @pytest.fixture()
 def restore_lifetime(lab):
     yield
+    if LIFETIMES == ["deployed"]:
+        return                                                    # nada foi alterado
     try:
         set_proposal_lifetime(lab, lab.topo.ipsec.proposal_lifetime)
     except QNetLabError as exc:                                   # o teardown nunca mascara o resultado
@@ -53,16 +61,20 @@ def test_rede06_rekey_rate(lab, capture, evidence, restore_lifetime, lifetime):
     H2: nenhuma interrupção do tráfego >= 1 s em nenhum túnel;
     H3 (quantificação): chaves por rekey e CPU por túnel em função do tempo de vida.
     Inconclusivo se a CPU do host passar de 80 % em p95 (DES-05)."""
+    deployed = lifetime == "deployed"
+    if deployed:
+        lifetime = lab.topo.ipsec.proposal_lifetime
     life = lifetime_s(lifetime)
     tunnels = all_tunnel_paths(lab)
     if not tunnels:
         pytest.skip("topologia sem túneis IPsec")
     for p in tunnels:
         preflight(lab, p)
-    changed = set_proposal_lifetime(lab, lifetime)
-    if not all(changed.values()):
-        pytest.fail(f"proposta 'qkd-prop' não encontrada em {[k for k, v in changed.items() if not v]}")
-    time.sleep(2 * life + 10)                                      # as SAs antigas expiram; vale o novo tempo de vida
+    if not deployed:
+        changed = set_proposal_lifetime(lab, lifetime)
+        if not all(changed.values()):
+            pytest.fail(f"proposta 'qkd-prop' não encontrada em {[k for k, v in changed.items() if not v]}")
+        time.sleep(2 * life + 10)                                  # as SAs antigas expiram; vale o novo tempo de vida
     window = min(max(10 * life, 180), MAX_WINDOW_S)
     probe = KmlProbe(lab)
     docker = lab.docker(required=True)
@@ -92,6 +104,7 @@ def test_rede06_rekey_rate(lab, capture, evidence, restore_lifetime, lifetime):
             "ping": tl.summary(min_lost=2)}
     first_keys = per_tunnel[first.tunnel.name]["keys"]
     evidence.record("lifetime", lifetime)
+    evidence.record("lifetime_source", "topologia implantada" if deployed else "alterado pelo REST em operação")
     evidence.record("window_s", window)
     evidence.record("rekeys_on_captured_link", {**rk, "link": ref.label,
                                                 "keys_per_observed_rekey": None if not rk["count"] or first_keys is None

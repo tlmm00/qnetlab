@@ -6,6 +6,11 @@ de um ``CREATE_CHILD_SA`` (pedido -> resposta) inclui o processamento do respond
 QKD no KME (``dec_keys``) quando ``ppk=qkd``: é a medida do custo da KML no rekey.
 
 UDP/500 e UDP/4500 (com o marcador "non-ESP" de 4 zeros) são aceitos.
+
+As notificações em claro (antes da carga cifrada ``SK``) também são lidas: é assim que a FID-03 vê ``USE_PPK``
+(RFC 8784 §3) ou ``USE_PPK_INT`` + ``INTERMEDIATE_EXCHANGE_SUPPORTED`` (RFC 9867, que é o que o RouterOS 7.22
+negocia) no ``IKE_SA_INIT``. A identidade da PPK vai cifrada (``IKE_AUTH``/``IKE_INTERMEDIATE``) e NÃO aparece na
+captura; o uso efetivo é confirmado pelo RouterOS (``ppk=true`` no peer ativo) e pelas chaves consumidas no KME.
 """
 from __future__ import annotations
 
@@ -17,7 +22,17 @@ from typing import Any, Dict, Iterable, List, Optional, Tuple
 from ..capture import _ip_packet, iter_packets
 from ..telemetry.probes import percentile
 
-EXCHANGES = {34: "IKE_SA_INIT", 35: "IKE_AUTH", 36: "CREATE_CHILD_SA", 37: "INFORMATIONAL"}
+EXCHANGES = {34: "IKE_SA_INIT", 35: "IKE_AUTH", 36: "CREATE_CHILD_SA", 37: "INFORMATIONAL",
+             43: "IKE_INTERMEDIATE"}                                    # 43: RFC 9242
+NOTIFY_PAYLOAD = 41
+SK_PAYLOAD = 46
+#: tipos de notificação de interesse (RFC 7296 §3.10.1, RFC 8784 §3)
+NOTIFY_TYPES = {16435: "USE_PPK", 16436: "PPK_IDENTITY", 16437: "NO_PPK_AUTH",
+                16438: "INTERMEDIATE_EXCHANGE_SUPPORTED", 16445: "USE_PPK_INT",
+                16388: "NAT_DETECTION_SOURCE_IP", 16389: "NAT_DETECTION_DESTINATION_IP",
+                16430: "IKEV2_FRAGMENTATION_SUPPORTED", 16431: "SIGNATURE_HASH_ALGORITHMS",
+                16404: "MULTIPLE_AUTH_SUPPORTED",
+                24: "AUTHENTICATION_FAILED", 14: "NO_PROPOSAL_CHOSEN", 17: "INVALID_KE_PAYLOAD"}
 FLAG_RESPONSE = 0x20
 FLAG_INITIATOR = 0x08
 
@@ -34,6 +49,12 @@ class IkeMessage:
     initiator: bool
     msg_id: int
     length: int
+    notifies: Tuple[int, ...] = ()        # tipos das notificações EM CLARO (o que vem depois de SK não é legível)
+    encrypted: bool = False               # a mensagem tem carga SK (cifrada)
+
+    @property
+    def notify_names(self) -> List[str]:
+        return [NOTIFY_TYPES.get(n, str(n)) for n in self.notifies]
 
 
 @dataclass
@@ -85,8 +106,52 @@ def parse_ike_header(ts: float, src: str, dst: str, sport: int, dport: int, payl
     if version >> 4 != 2 or exch not in EXCHANGES:
         return None
     msg_id, length = struct.unpack("!II", payload[20:28])
+    notifies, encrypted = _cleartext_notifies(payload[16], payload[28:])
     return IkeMessage(ts, src, dst, spi_i, spi_r, EXCHANGES[exch], bool(flags & FLAG_RESPONSE),
-                      bool(flags & FLAG_INITIATOR), msg_id, length)
+                      bool(flags & FLAG_INITIATOR), msg_id, length, notifies, encrypted)
+
+
+def _cleartext_notifies(next_payload: int, body: bytes) -> Tuple[Tuple[int, ...], bool]:
+    """Percorre a cadeia de cargas genéricas (RFC 7296 §3.2) até a SK; devolve os tipos de Notify vistos."""
+    out: List[int] = []
+    off, guard = 0, 0
+    while next_payload and guard < 64:
+        guard += 1
+        if next_payload == SK_PAYLOAD:
+            return tuple(out), True
+        if len(body) < off + 4:
+            break
+        nxt, _crit, plen = body[off], body[off + 1], struct.unpack("!H", body[off + 2:off + 4])[0]
+        if plen < 4 or len(body) < off + plen:
+            break
+        if next_payload == NOTIFY_PAYLOAD and plen >= 8:
+            out.append(struct.unpack("!H", body[off + 6:off + 8])[0])
+        next_payload, off = nxt, off + plen
+    return tuple(out), False
+
+
+def ppk_negotiation(messages: Iterable[IkeMessage]) -> Dict[str, Any]:
+    """FID-03: PPK anunciada no ``IKE_SA_INIT`` (pedido e resposta) e quantos ``IKE_AUTH`` seguiram.
+
+    ``use_ppk_*`` contam a PPK por QUALQUER dos mecanismos: ``USE_PPK`` (RFC 8784) ou ``USE_PPK_INT`` (RFC 9867);
+    ``mechanism`` diz qual apareceu."""
+    messages = list(messages)
+    init_req = [m for m in messages if m.exchange == "IKE_SA_INIT" and not m.response]
+    init_rsp = [m for m in messages if m.exchange == "IKE_SA_INIT" and m.response]
+    auth = [m for m in messages if m.exchange == "IKE_AUTH"]
+    ppk = lambda m: 16435 in m.notifies or 16445 in m.notifies                       # noqa: E731
+    seen = {n for m in init_req + init_rsp for n in m.notifies}
+    mech = [name for code, name in ((16435, "RFC 8784 (USE_PPK)"), (16445, "RFC 9867 (USE_PPK_INT)")) if code in seen]
+    return {
+        "ike_sa_init_requests": len(init_req), "ike_sa_init_responses": len(init_rsp),
+        "use_ppk_in_request": sum(ppk(m) for m in init_req),
+        "use_ppk_in_response": sum(ppk(m) for m in init_rsp),
+        "mechanism": mech,
+        "intermediate_supported": 16438 in seen,
+        "ike_intermediate_messages": sum(m.exchange == "IKE_INTERMEDIATE" for m in messages),
+        "ike_auth_messages": len(auth), "ike_auth_encrypted": sum(m.encrypted for m in auth),
+        "notifies_seen": sorted({n for m in messages for n in m.notify_names}),
+    }
 
 
 def ike_messages(path: Path) -> List[IkeMessage]:
@@ -137,6 +202,19 @@ def collisions(exchanges: Iterable[IkeExchange], window_s: float = 2.0, kind: st
         else:
             i += 1
     return n
+
+
+def rekey_intervals(exchanges: List[IkeExchange], kind: str = "CREATE_CHILD_SA") -> Dict[str, List[float]]:
+    """FID-04: intervalos entre rekeys sucessivos do MESMO iniciador (cada lado renova as próprias SAs) e do túnel."""
+    sel = sorted((e for e in exchanges if e.exchange == kind), key=lambda e: e.request_ts)
+    by: Dict[str, List[float]] = {}
+    last: Dict[str, float] = {}
+    for e in sel:
+        if e.requester in last:
+            by.setdefault(e.requester, []).append(round(e.request_ts - last[e.requester], 3))
+        last[e.requester] = e.request_ts
+    by["_tunnel"] = [round(b.request_ts - a.request_ts, 3) for a, b in zip(sel, sel[1:])]
+    return by
 
 
 def rekey_summary(exchanges: List[IkeExchange], kind: str = "CREATE_CHILD_SA") -> Dict[str, Any]:
